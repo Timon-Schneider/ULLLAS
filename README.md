@@ -140,7 +140,7 @@ ulllas recv --out-channels 0,1 --port 9000
 | `--jitter <packets>` | recv | `2` | Receiver-only: static jitter buffer size in packets (1–8). Ignored on sender |
 | `--plc` | recv | off | Packet loss concealment: hold the last frame briefly then fade to silence on loss. No added latency |
 | `--fec <N>` | both | off | XOR forward error correction: send a parity packet every `N` data packets. Receiver delays playback by one FEC group (`N+1` packets) to enable recovery. `N` in `[2..16]` |
-| `--drift-comp` | recv | off | Smoothly adjusts the sample rate via Lanczos SRC to track the sender's clock over long sessions. Adds ~1.4 ms latency |
+| `--drift-comp` | recv | off | Smoothly adjusts the sample rate via Lanczos SRC to track the sender's clock over long sessions. Feed-forward clock-rate estimate; adds only filter history (~0.24 ms) |
 | `--list-devices` | both | — | List audio devices and exit |
 | `--verbose` | both | off | Show peak levels and full stats in status line |
 | `--help` / `-h` | both | — | Print usage |
@@ -166,7 +166,7 @@ ulllas recv --out-channels 0,1 --port 9000
 
 All calculations assume **48 kHz sample rate** and negligible LAN network latency (<1 ms). The sender and receiver audio buffers each add **buffer / sample_rate** seconds. On the receiver, `--jitter N` adds **N × buffer** frames of jitter buffer latency.
 
-`--drift-comp` inserts a variable-rate Lanczos sample-rate converter (SRC) in the receiver pipeline. The SRC maintains its own internal FIFO (target: 64 frames) plus a filter group delay of 3.5 frames (8-tap symmetric FIR), adding **~1.4 ms** of additional latency.
+`--drift-comp` inserts a variable-rate Lanczos sample-rate converter (SRC) in the receiver pipeline. The SRC keeps only its filter history (8 frames, ~0.17 ms); it does **not** add an extra packet of playback latency. Clock tracking uses a least-squares estimate of sender and receiver audio rates, not a large buffer. At the default `--buffer 128 --jitter 2` the total added latency is **~0.24 ms** (history + filter group delay).
 
 ### Default config (`--buffer 128 --jitter 2`)
 
@@ -180,13 +180,12 @@ All calculations assume **48 kHz sample rate** and negligible LAN network latenc
 | Pipeline Stage | Frames | Latency |
 |---|---|---|
 | Sender capture buffer | 128 | 2.67 ms |
-| Receiver jitter buffer | 2 × 128 = 256 | 5.33 ms |
-| SRC FIFO target | 64 | 1.33 ms |
+| Receiver jitter buffer + SRC history | 2 × 128 + 8 = 264 | 5.50 ms |
 | SRC filter group delay | 3.5 | 0.07 ms |
 | Receiver output buffer | 128 | 2.67 ms |
-| **E2E (with drift-comp)** | **579.5** | **12.07 ms** |
+| **E2E (with drift-comp)** | **523.5** | **10.91 ms** |
 
-> **Difference:** `--drift-comp` adds **+1.40 ms**
+> **Difference:** `--drift-comp` adds **+0.24 ms**
 
 ### `--buffer 256 --jitter 2`
 
@@ -200,22 +199,21 @@ All calculations assume **48 kHz sample rate** and negligible LAN network latenc
 | Pipeline Stage | Frames | Latency |
 |---|---|---|
 | Sender capture buffer | 256 | 5.33 ms |
-| Receiver jitter buffer | 2 × 256 = 512 | 10.67 ms |
-| SRC FIFO target | 64 | 1.33 ms |
+| Receiver jitter buffer + SRC history | 2 × 256 + 8 = 520 | 10.83 ms |
 | SRC filter group delay | 3.5 | 0.07 ms |
 | Receiver output buffer | 256 | 5.33 ms |
-| **E2E (with drift-comp)** | **1091.5** | **22.74 ms** |
+| **E2E (with drift-comp)** | **1035.5** | **21.57 ms** |
 
-> **Difference:** `--drift-comp` adds **+1.41 ms**
+> **Difference:** `--drift-comp` adds **+0.24 ms**
 
 ### Additional options
 
 | Option | Latency impact |
 |---|---|
 | `--jitter N` | Adds `(N − default) × buffer` frames. Each increment of `--jitter` adds one buffer period (~2.67 ms at default 128, ~5.33 ms at 256) |
-| `--fec N` | Adds `(N + 1) × buffer` frames of FEC group delay on the receiver. E.g. `--fec 4` adds 5 × 128 = 640 frames (13.33 ms) at default buffer |
+| `--fec N` | Adds `(N + 1) × buffer` frames of FEC group delay on the receiver. E.g. `--fec 4` adds 5 × 128 = 640 frames (13.33 ms) at default buffer. With `--drift-comp`, only the 8-frame SRC history is added on top |
 | `--plc` | None. PLC holds the last frame and fades on loss — no additional buffering |
-| `--drift-comp` | See above. Adds SRC FIFO (64 frames) + filter group delay (3.5 frames) = ~1.4 ms |
+| `--drift-comp` | See above. Adds filter history (8 frames) + filter group delay (3.5 frames) = ~0.24 ms at default 128-frame buffers |
 
 ---
 
@@ -468,6 +466,32 @@ For streaming game audio (speaker output, not microphone), you need a loopback d
 - Or use a hardware loopback cable
 
 Select the loopback device in ASIO4ALL as the input source on the sender PC.
+
+---
+
+## Testing
+
+A headless test suite exercises the real sender → UDP → receiver →
+jitter/PLC/FEC/SRC pipeline without audio hardware, on Windows, Linux and
+macOS.  It includes a userspace network emulator (loss, jitter, reordering,
+bursts, corruption, outages, process crashes), objective audio-quality
+analysis (SNR, THD+N, dropouts, clicks, pitch, buffer health, marker-based
+roundtrip latency, clock drift), multi-receiver fan-out/recovery tests, unit
+tests and protocol fuzzing.  Sender and receiver clocks can be run at
+different speeds to exercise drift compensation.
+
+```powershell
+cmake -S . -B build -DULLLAS_BUILD_TESTS=ON
+cmake --build build --target ulllas_test ulllas_unit
+python tests/tools/run_suite.py --quick
+```
+
+The report is written to `tests/out/latest/report.md`, with raw metrics in
+`results.json`, receiver WAVs, plots and per-process logs.  Use `--full` for
+the larger matrix (including marker-measured end-to-end latency, pitch/buffer
+drift diagnostics, and multi-receiver recovery), `--fuzz` for the UDP fuzzer,
+and `--repeat N` for stress runs.  See [tests/README.md](tests/README.md) for details, metrics, CI and
+cross-OS testing without a second PC.
 
 ---
 

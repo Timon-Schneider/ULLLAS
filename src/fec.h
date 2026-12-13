@@ -70,6 +70,8 @@ typedef struct {
     uint32_t head_seq; /* seq of the oldest slot (slot 0) */
     int      head_idx; /* slot index of head (rotates) */
     int      started;  /* whether head_seq is meaningful yet */
+    uint32_t max_seq_seen; /* highest seq observed, for a clean shutdown flush */
+    int      have_max_seq;
 
     uint64_t recovered_count;
     uint64_t unrecoverable_count;
@@ -84,7 +86,7 @@ void fec_rx_destroy(FecRxState *st);
  * NULL payload when a slot is irrecoverably lost (caller fills via
  * PLC). */
 void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_samples, const uint8_t *payload,
-                    FecRxEmitCb emit, void *userdata);
+                    size_t payload_len, FecRxEmitCb emit, void *userdata);
 
 /* Flush all remaining slots in the window (called on shutdown or stream
  * restart). */

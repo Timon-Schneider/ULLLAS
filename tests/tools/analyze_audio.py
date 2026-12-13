@@ -1,0 +1,1201 @@
+#!/usr/bin/env python3
+"""Objective audio-quality analysis for ULLLAS end-to-end captures.
+
+The receiver's WAV output is compared with the known sender probe.  The report
+contains numbers an agent (or a human) can inspect without listening:
+
+  * end-to-end latency and clock drift
+  * SNR and segmental SNR
+  * THD and THD+N for tone probes
+  * dropout events (time, duration, total)
+  * digital-silence / PLC-hold runs
+  * click/glitch events detected in the error signal
+  * clipping, peak/RMS levels, channel-swap detection
+  * ULLLAS receiver counters and network-emulator counters
+
+No perceptual codec score is attempted: for uncompressed PCM the signal-domain
+metrics above are the useful ones.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+from scipy import signal
+from scipy.io import wavfile
+
+
+# ---------------------------------------------------------------------------
+# Loading and helpers
+# ---------------------------------------------------------------------------
+
+def read_json(path: str | Path | None) -> dict:
+    if not path:
+        return {}
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnboundLocalError):
+        return {}
+
+
+def read_jsonl(path: str | Path | None) -> list[dict]:
+    if not path:
+        return []
+    rows: list[dict] = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return []
+    return rows
+
+
+def analyze_buffer_telemetry(path: str | Path | None, rate: int) -> dict[str, Any]:
+    """Summarise high-rate receiver ring/FIFO telemetry.
+
+    Settling is defined as the first time total buffered audio stays above 90 %
+    of target for one second.  Empty events are only counted after that point,
+    which is exactly the "it settled and later dropped out" condition.
+    """
+    rows = read_jsonl(path)
+    if len(rows) < 5:
+        return {"telemetry_available": False}
+    t = np.array([float(r.get("t", 0.0)) for r in rows])
+    total = np.array([float(r.get("total", 0.0)) for r in rows])
+    avail = np.array([float(r.get("avail", 0.0)) for r in rows])
+    fifo = np.array([float(r.get("fifo", 0.0)) for r in rows])
+    target = float(np.median([float(r.get("target", 0.0)) for r in rows]))
+    ratio = np.array([float(r.get("ratio", 1.0)) for r in rows])
+    under = np.array([float(r.get("underruns", 0.0)) for r in rows])
+    starve = np.array([float(r.get("src_starved", 0.0)) for r in rows])
+    if target <= 0:
+        target = max(1.0, float(np.percentile(total, 50)))
+
+    # The receiver deliberately outlives the sender.  Ignore the final drain
+    # (total -> 0 forever) so it is not reported as a buffer automation
+    # failure.
+    active = np.flatnonzero(total > max(1.0, 0.10 * target))
+    if active.size:
+        end = int(active[-1]) + 1
+        t, total, avail, fifo, ratio = t[:end], total[:end], avail[:end], fifo[:end], ratio[:end]
+        under, starve = under[:end], starve[:end]
+    active_end_t = float(t[-1]) if len(t) else 0.0
+
+    # 1-second sustained high-buffer settling.
+    hi = total >= 0.90 * target
+    settle_idx = 0
+    for i in range(len(t)):
+        j = np.searchsorted(t, t[i] + 1.0, side="right")
+        if j <= len(t) and np.all(hi[i:j]):
+            settle_idx = i
+            break
+    settle_t = float(t[settle_idx])
+    # Exclude the last 0.25 s before the stream ends; the final drain is not
+    # an automation failure.
+    active_mask = t <= max(settle_t, active_end_t - 0.25)
+    mask = (t >= settle_t) & active_mask
+    ta = total[mask]
+    aa = avail[mask]
+    fa = fifo[mask]
+    ra = ratio[mask]
+
+    empty_thresh = max(1.0, 0.20 * target)
+    empty = ta < empty_thresh
+    # Merge empty runs and record their audio-time lengths.
+    empty_events: list[dict[str, float]] = []
+    i = 0
+    while i < len(empty):
+        if not empty[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(empty) and empty[j]:
+            j += 1
+        prev = ta[max(0, i - 10):i]
+        nxt = ta[j:j + 10]
+        empty_events.append({
+            "start_s": float(t[mask][i]),
+            "duration_s": float((j - i) * np.median(np.diff(t)) if j - i > 1 else 0.0),
+            "min_total": float(np.min(ta[i:j])),
+            "max_total_before": float(np.max(prev)) if prev.size else None,
+            "max_total_after": float(np.max(nxt)) if nxt.size else None,
+            "ratio_at_event": float(ra[i]) if i < len(ra) else None,
+        })
+        i = j
+
+    # Pitch/control movement: ratio slew is what the listener hears as bend.
+    dr = np.abs(np.diff(ra)) if len(ra) > 1 else np.array([0.0])
+    mi = np.flatnonzero(mask)
+    end_idx = int(mi[-1]) if mi.size else settle_idx
+    return {
+        "telemetry_available": True,
+        "telemetry_rows": int(len(rows)),
+        "active_end_s": active_end_t,
+        "settle_s": settle_t,
+        "target_frames": target,
+        "min_total_after_settle": float(np.min(ta)) if len(ta) else 0.0,
+        "p5_total_after_settle": float(np.percentile(ta, 5)) if len(ta) else 0.0,
+        "median_total_after_settle": float(np.median(ta)) if len(ta) else 0.0,
+        "max_total_after_settle": float(np.max(ta)) if len(ta) else 0.0,
+        "min_avail_after_settle": float(np.min(aa)) if len(aa) else 0.0,
+        "min_fifo_after_settle": float(np.min(fa)) if len(fa) else 0.0,
+        "empty_after_settle": int(len(empty_events)),
+        "empty_events": empty_events[:50],
+        "ratio_min": float(np.min(ra)) if len(ra) else 1.0,
+        "ratio_max": float(np.max(ra)) if len(ra) else 1.0,
+        "ratio_peak_to_peak_ppm": float((np.max(ra) - np.min(ra)) * 1e6) if len(ra) else 0.0,
+        "ratio_max_step_ppm": float(np.max(dr) * 1e6) if len(dr) else 0.0,
+        "underruns_after_settle": int(max(0, int(under[end_idx] - under[settle_idx]))),
+        "src_starved_after_settle": int(max(0, int(starve[end_idx] - starve[settle_idx]))),
+        "series": {
+            "t": t[::max(1, len(t) // 2000)].round(4).tolist(),
+            "total": total[::max(1, len(total) // 2000)].round(2).tolist(),
+            "avail": avail[::max(1, len(avail) // 2000)].round(2).tolist(),
+            "fifo": fifo[::max(1, len(fifo) // 2000)].round(2).tolist(),
+            "ratio": ratio[::max(1, len(ratio) // 2000)].round(8).tolist(),
+        },
+    }
+
+
+def analyze_pitch(out: np.ndarray, rate: int, tones: list[float] | None,
+                  window_s: float = 0.10, hop_s: float = 0.05) -> dict[str, Any]:
+    """Estimate per-window pitch deviation in cents for the tone probe."""
+    if not tones:
+        return {"pitch_available": False}
+    ch = min(out.shape[1], len(tones))
+    win = max(256, int(window_s * rate))
+    hop = max(1, int(hop_s * rate))
+    tracks: list[list[float]] = []
+    times: list[float] = []
+    for start in range(0, max(0, out.shape[0] - win), hop):
+        seg = out[start:start + win]
+        if rms(seg) < 10 ** (-55.0 / 20.0):
+            continue
+        times.append((start + win / 2) / rate)
+        row = []
+        for c in range(ch):
+            x = seg[:, c] * np.hanning(win)
+            spec = np.fft.rfft(x, n=win * 4)
+            freqs = np.fft.rfftfreq(win * 4, 1.0 / rate)
+            f0 = tones[c]
+            lo, hi = np.searchsorted(freqs, f0 * 0.90), np.searchsorted(freqs, f0 * 1.10)
+            if hi <= lo + 2:
+                row.append(0.0)
+                continue
+            k = lo + int(np.argmax(np.abs(spec[lo:hi])))
+            # Parabolic interpolation around the peak.
+            if 0 < k < len(spec) - 1:
+                a, b, cc = np.abs(spec[k - 1]), np.abs(spec[k]), np.abs(spec[k + 1])
+                den = a - 2 * b + cc
+                delta = 0.5 * (a - cc) / den if abs(den) > 1e-20 else 0.0
+            else:
+                delta = 0.0
+            fpk = freqs[k] + delta * (freqs[1] - freqs[0])
+            row.append(1200.0 * math.log2(max(fpk, 1e-9) / f0))
+        tracks.append(row)
+    if not tracks:
+        return {"pitch_available": False}
+    arr = np.array(tracks)
+    flat = np.abs(arr)
+    return {
+        "pitch_available": True,
+        "pitch_cents_median": [float(x) for x in np.median(arr, axis=0)],
+        "pitch_cents_abs_median": float(np.median(flat)),
+        "pitch_cents_abs_p95": float(np.percentile(flat, 95)),
+        "pitch_cents_abs_max": float(np.max(flat)),
+        "pitch_cents_std": float(np.std(arr)),
+        "pitch_series": {"t": [round(x, 4) for x in times[::max(1, len(times) // 1000)]],
+                         "cents": arr[::max(1, len(times) // 1000)].round(3).tolist()},
+    }
+
+
+def analyze_marker_latency(events_path: str | Path | None,
+                           telemetry_path: str | Path | None,
+                           out: np.ndarray, rate: int) -> dict[str, Any]:
+    """Measure sender-capture -> receiver-playback latency from click markers."""
+    events = read_jsonl(events_path)
+    rows = read_jsonl(telemetry_path)
+    if not events or not rows or out.size == 0:
+        return {"marker_latency_available": False}
+    abs_t = []
+    for r in rows:
+        if "abs" in r:
+            abs_t.append((float(r["frame"]), float(r["nframes"]), float(r["abs"])))
+    if not abs_t:
+        return {"marker_latency_available": False}
+
+    nyq = rate / 2.0
+    try:
+        sos = signal.butter(6, min(6000.0, nyq * 0.8) / nyq, btype="highpass", output="sos")
+        hp = np.abs(signal.sosfiltfilt(sos, out, axis=0)).max(axis=1)
+    except Exception:
+        hp = np.abs(out).max(axis=1)
+    med = float(np.median(hp))
+    mad = float(np.median(np.abs(hp - med))) + 1e-12
+    # The deliberate marker impulse is much larger than PLC/network clicks.
+    # Require a substantial fraction of the strongest impulse so a dropped
+    # packet's concealment edge is not mistaken for a latency marker.
+    marker_height = max(0.02, med + 10.0 * mad, 0.5 * float(np.max(hp)))
+    peaks, _ = signal.find_peaks(hp, height=marker_height,
+                                 distance=max(1, int(0.10 * rate)))
+    if len(peaks) == 0:
+        return {"marker_latency_available": False}
+
+    # Map output marker sample to the wall time of the callback that played it.
+    starts = np.array([x[0] for x in abs_t], dtype=np.float64)
+    ends = starts + np.array([x[1] for x in abs_t], dtype=np.float64)
+    walls = np.array([x[2] for x in abs_t], dtype=np.float64)
+    out_abs = []
+    for p in peaks:
+        j = int(np.searchsorted(starts, p, side="right") - 1)
+        if j < 0:
+            continue
+        if p < starts[j] or p >= ends[j]:
+            # marker between callback blocks; use nearest
+            j = int(np.argmin(np.abs(starts - p)))
+        out_abs.append(walls[j] + (p - starts[j]) / rate)
+    out_abs.sort()
+
+    sender_t = sorted(float(e.get("t_wall", 0.0)) for e in events)
+    lat = []
+    # Pair each output marker with the nearest preceding sender marker.  A
+    # marker can be lost without shifting every later pairing.
+    for ot in out_abs:
+        j = int(np.searchsorted(sender_t, ot, side="right") - 1)
+        if j < 0:
+            continue
+        dt = ot - sender_t[j]
+        if 0.0 < dt < 1.0:
+            lat.append(dt)
+    if not lat:
+        return {"marker_latency_available": False,
+                "marker_output_count": len(peaks),
+                "marker_sender_count": len(events)}
+    a = np.array(lat) * 1000.0
+    return {
+        "marker_latency_available": True,
+        "marker_count": int(len(a)),
+        "marker_sender_count": len(events),
+        "marker_output_count": len(peaks),
+        "latency_min_ms": float(np.min(a)),
+        "latency_median_ms": float(np.median(a)),
+        "latency_p95_ms": float(np.percentile(a, 95)),
+        "latency_max_ms": float(np.max(a)),
+        "latency_std_ms": float(np.std(a)),
+        "latency_series_ms": a.round(3).tolist()[:500],
+    }
+
+
+def load_wav(path: str | Path) -> tuple[int, np.ndarray]:
+    rate, raw = wavfile.read(str(path))
+    if raw.ndim == 1:
+        raw = raw[:, None]
+    if raw.dtype == np.int16:
+        x = raw.astype(np.float64) / 32768.0
+    elif raw.dtype == np.int32:
+        x = raw.astype(np.float64) / 2147483648.0
+    elif raw.dtype == np.uint8:
+        x = (raw.astype(np.float64) - 128.0) / 128.0
+    elif raw.dtype in (np.float32, np.float64):
+        x = raw.astype(np.float64)
+    else:
+        raise ValueError(f"unsupported WAV dtype {raw.dtype}")
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    return int(rate), x
+
+
+def jsonable(value: Any) -> Any:
+    """Convert numpy scalars/arrays and nested containers to JSON-safe types."""
+    if isinstance(value, dict):
+        return {str(k): jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [jsonable(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def db(x: float, floor: float = -200.0) -> float:
+    if x <= 0.0 or not math.isfinite(x):
+        return floor
+    return 20.0 * math.log10(max(x, 1e-20))
+
+
+def rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x)))) if x.size else 0.0
+
+
+def block_rms(x: np.ndarray, block: int) -> np.ndarray:
+    """Per-channel block RMS. x is frames x channels."""
+    n = x.shape[0]
+    if n == 0:
+        return np.zeros((0, x.shape[1]))
+    blocks = (n + block - 1) // block
+    pad = blocks * block - n
+    if pad:
+        x = np.pad(x, ((0, pad), (0, 0)), mode="constant")
+    r = np.sqrt(np.mean(np.square(x.reshape(blocks, block, x.shape[1])), axis=1))
+    return r
+
+
+def onset_sample(x: np.ndarray, rate: int) -> int:
+    """First sample of sustained activity (used for coarse alignment)."""
+    if x.size == 0:
+        return 0
+    mono = np.max(np.abs(x), axis=1)
+    peak = float(np.max(mono)) if mono.size else 0.0
+    if peak <= 1e-12:
+        return 0
+    threshold = max(1e-6, peak * 0.01)
+    idx = np.flatnonzero(mono > threshold)
+    if idx.size == 0:
+        return 0
+    # Require a few consecutive active samples so a single click does not win.
+    for i in idx:
+        end = min(len(mono), i + max(1, rate // 200))
+        if np.count_nonzero(mono[i:end] > threshold) >= min(3, end - i):
+            return int(i)
+    return int(idx[0])
+
+
+def active_end_sample(x: np.ndarray, rate: int, threshold_dbfs: float = -60.0) -> int:
+    """Last sample belonging to a non-silent 10 ms block (trims trailing zeros)."""
+    if x.size == 0:
+        return 0
+    block = max(1, int(0.010 * rate))
+    nblocks = (x.shape[0] + block - 1) // block
+    pad = nblocks * block - x.shape[0]
+    if pad:
+        x = np.pad(x, ((0, pad), (0, 0)), mode="constant")
+    r = block_rms(x, block)
+    active = np.flatnonzero(np.max(r, axis=1) > 10 ** (threshold_dbfs / 20.0))
+    if active.size == 0:
+        return 0
+    return min(x.shape[0], (int(active[-1]) + 1) * block)
+
+
+def _corr_lag(ref: np.ndarray, out: np.ndarray, coarse: int, rate: int,
+              start_s: float = 0.5, win_s: float = 1.0,
+              margin_s: float = 0.05) -> tuple[int, float]:
+    """Refine a coarse lag by normalized FFT cross-correlation."""
+    ch = min(ref.shape[1], out.shape[1])
+    win = max(64, int(win_s * rate))
+    margin = max(16, int(margin_s * rate))
+    start = int(start_s * rate)
+    if start + win > ref.shape[0]:
+        start = max(0, ref.shape[0] - win)
+    if start < 0 or win <= 0:
+        return coarse, 0.0
+
+    lo = coarse + start - margin
+    seg_len = win + 2 * margin
+    if lo < 0 or lo + seg_len > out.shape[0]:
+        # Fall back to a smaller search range near the available data.
+        lo = max(0, min(lo, out.shape[0] - seg_len))
+    if lo < 0 or lo + seg_len > out.shape[0] or start + win > ref.shape[0]:
+        return coarse, 0.0
+
+    total = np.zeros(2 * margin + 1, dtype=np.float64)
+    for c in range(ch):
+        r = ref[start:start + win, c]
+        seg = out[lo:lo + seg_len, c]
+        denom = math.sqrt(float(np.sum(r * r)) * float(np.sum(seg * seg))) + 1e-18
+        corr = signal.fftconvolve(seg, r[::-1], mode="valid") / denom
+        total += corr
+    total /= max(1, ch)
+    a = np.abs(total)
+    peak = float(np.max(a))
+    # A single tone correlates again every period.  Near-equal peaks should
+    # resolve to the one closest to the coarse onset lag, otherwise the lag
+    # track jumps between adjacent periods and fabricates distortion.
+    candidates = np.flatnonzero(a >= peak * 0.995)
+    if candidates.size:
+        lags = lo + candidates - start
+        p = int(candidates[np.argmin(np.abs(lags - coarse))])
+    else:
+        p = int(np.argmax(a))
+    quality = float(a[p])
+    lag = lo + p - start
+    return lag, quality
+
+
+def best_tail_match(ref: np.ndarray, out: np.ndarray, rate: int,
+                    window_s: float = 0.5) -> float:
+    """Best normalized correlation of a late output window anywhere in ref.
+
+    This is deliberately position-independent: after an outage or restart the
+    stream can resume at a different reference position.  It answers "is the
+    audio after the event still an intact copy of the probe?" without relying
+    on a fragile global timeline.
+    """
+    end = active_end_sample(out, rate)
+    if end <= 0:
+        return 0.0
+    win = max(1024, int(window_s * rate))
+    start = max(0, end - win - int(0.2 * rate))
+    if start + win > out.shape[0]:
+        start = max(0, out.shape[0] - win)
+    oseg = out[start:start + win]
+    if oseg.shape[0] < 256:
+        return 0.0
+    if ref.shape[0] < oseg.shape[0]:
+        return 0.0
+    total = np.zeros(ref.shape[0] - oseg.shape[0] + 1, dtype=np.float64)
+    ch = min(ref.shape[1], oseg.shape[1])
+    ones = np.ones(oseg.shape[0], dtype=np.float64)
+    for c in range(ch):
+        r = ref[:, c]
+        o = oseg[:, c]
+        corr = signal.fftconvolve(r, o[::-1], mode="valid")
+        # Normalise by the energy of each *candidate window*, not the whole
+        # (potentially 20 s long) reference, otherwise the score is limited
+        # by the window/reference length ratio.
+        local_energy = signal.fftconvolve(r * r, ones, mode="valid")
+        denom = np.sqrt(np.maximum(local_energy, 0.0)) * (np.linalg.norm(o) + 1e-18)
+        total += corr / (denom + 1e-18)
+    total /= max(1, ch)
+    return float(np.max(np.abs(total)))
+
+
+def find_global_lag(ref: np.ndarray, out: np.ndarray, rate: int) -> tuple[int, float]:
+    coarse = onset_sample(out, rate) - onset_sample(ref, rate)
+    lag, quality = _corr_lag(ref, out, coarse, rate, start_s=0.5, win_s=1.0,
+                             margin_s=max(0.05, 0.02 + 0.01 * abs(coarse) / rate))
+    return lag, quality
+
+
+def lag_track(ref: np.ndarray, out: np.ndarray, coarse: int, rate: int,
+              win_s: float = 0.25, step_s: float = 0.25,
+              margin_s: float = 0.05) -> list[dict]:
+    """Short-window lag estimates, enough to follow a dropout-induced shift."""
+    duration = min(ref.shape[0], out.shape[0]) / rate
+    points: list[dict] = []
+    start = 0.25
+    while start + win_s < duration:
+        lag, quality = _corr_lag(ref, out, coarse, rate, start_s=start,
+                                 win_s=win_s, margin_s=margin_s)
+        if quality > 0.35:
+            points.append({"t_s": start + win_s / 2.0, "lag": lag,
+                           "quality": quality})
+        start += step_s
+    return points
+
+
+def frac_shift(y: np.ndarray, start: float, n: int) -> np.ndarray:
+    """Vectorised Catmull-Rom interpolation at fractional positions."""
+    x = start + np.arange(n, dtype=np.float64)
+    k = np.floor(x).astype(np.int64)
+    f = x - k
+    k0 = np.clip(k - 1, 0, len(y) - 1)
+    k1 = np.clip(k, 0, len(y) - 1)
+    k2 = np.clip(k + 1, 0, len(y) - 1)
+    k3 = np.clip(k + 2, 0, len(y) - 1)
+    p0, p1, p2, p3 = y[k0], y[k1], y[k2], y[k3]
+    return 0.5 * ((2.0 * p1) + (-p0 + p2) * f
+                  + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f * f
+                  + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f * f * f)
+
+
+def segmental_snr_aligned(ref: np.ndarray, out: np.ndarray, rate: int,
+                          lag_points: list[dict], block_s: float = 0.020,
+                          skip_s: float = 0.10) -> tuple[float, float, int, int]:
+    """Segmental SNR using a local lag per block.
+
+    A single underrun can shift everything after it by one packet.  That is a
+    gap, not permanent distortion; a global correlation would label the rest
+    of the stream as bad.  Here each block uses the nearest measured lag.
+    """
+    block = max(8, int(block_s * rate))
+    skip = int(skip_s * rate)
+    n = min(ref.shape[0], out.shape[0])
+    if n <= skip * 2 + block or not lag_points:
+        return -20.0, -20.0, 0, 0
+    ch = min(ref.shape[1], out.shape[1])
+    ts = np.array([p["t_s"] for p in lag_points], dtype=np.float64)
+    ls = np.array([p["lag"] for p in lag_points], dtype=np.float64)
+    snrs: list[float] = []
+    unaligned = 0
+    start = skip
+    while start + block <= n - skip:
+        t = (start + block / 2.0) / rate
+        lag = int(round(float(np.interp(t, ts, ls))))
+        ostart = start + lag
+        if ostart < 0 or ostart + block > out.shape[0]:
+            unaligned += 1
+            start += block
+            continue
+        r = ref[start:start + block, :ch]
+        o = out[ostart:ostart + block, :ch]
+        # The drift SRC introduces a fractional sample delay.  A pure integer
+        # lag leaves a phase error that looks like ~25 dB "distortion" even
+        # though the audio is clean.  Parabolic interpolation of the ±1-sample
+        # correlation peak gives the sub-sample residual; compare against the
+        # reference shifted by the opposite amount.
+        delta = 0.0
+        cs = []
+        for d in (-1, 0, 1):
+            oo = out[ostart + d:ostart + d + block, :ch]
+            if oo.shape != r.shape:
+                continue
+            csum = 0.0
+            for c in range(ch):
+                den = math.sqrt(float(np.sum(r[:, c] ** 2)) * float(np.sum(oo[:, c] ** 2))) + 1e-18
+                csum += float(np.dot(r[:, c], oo[:, c])) / den
+            cs.append(csum / max(1, ch))
+        if len(cs) == 3:
+            cm, c0, cp = cs
+            den = cm - 2.0 * c0 + cp
+            if abs(den) > 1e-12:
+                delta = float(np.clip(0.5 * (cm - cp) / den, -0.9, 0.9))
+        if abs(delta) > 0.05:
+            rs = np.column_stack([frac_shift(ref[:, c], start - delta, block)
+                                  for c in range(ch)])
+        else:
+            rs = r
+        rm = np.mean(rs, axis=1)
+        om = np.mean(o, axis=1)
+        rp = float(np.mean(rm * rm))
+        ep = float(np.mean((om - rm) ** 2))
+        # Very low correlation means this block was lost, not distorted.
+        denom = math.sqrt(float(np.sum(rm * rm)) * float(np.sum(om * om))) + 1e-18
+        corr = float(np.dot(rm, om)) / denom
+        if corr < 0.5:
+            unaligned += 1
+            start += block
+            continue
+        if rp > 1e-10:
+            snrs.append(float(np.clip(10.0 * math.log10(max(rp, 1e-20) / max(ep, 1e-20)),
+                                      -20.0, 100.0)))
+        start += block
+    if not snrs:
+        return -20.0, -20.0, 0, unaligned
+    snrs_a = np.array(snrs)
+    return (float(np.median(snrs_a)), float(np.percentile(snrs_a, 10)),
+            int(np.count_nonzero(snrs_a < 15.0)), unaligned)
+
+
+def segmental_snr(ref: np.ndarray, out: np.ndarray, rate: int,
+                  block_s: float = 0.020, skip_s: float = 0.10) -> tuple[float, float, int]:
+    block = max(8, int(block_s * rate))
+    skip = int(skip_s * rate)
+    n = min(ref.shape[0], out.shape[0])
+    if n <= skip * 2 + block:
+        return -20.0, -20.0, 0
+    r = ref[skip:n - skip]
+    o = out[skip:n - skip]
+    ch = min(r.shape[1], o.shape[1])
+    # Mono-sum for a single segmental SNR series.
+    rm = np.mean(r[:, :ch], axis=1)
+    om = np.mean(o[:, :ch], axis=1)
+    br = block_rms(rm[:, None], block)[:, 0]
+    bo = block_rms(om[:, None], block)[:, 0]
+    err = block_rms((om - rm)[:, None], block)[:, 0]
+    valid = br > 1e-5
+    if not np.any(valid):
+        return -20.0, -20.0, 0
+    snr = 10.0 * np.log10(np.maximum(br[valid] ** 2, 1e-20) / np.maximum(err[valid] ** 2, 1e-20))
+    snr = np.clip(snr, -20.0, 100.0)
+    bad = int(np.count_nonzero(snr < 15.0))
+    return float(np.median(snr)), float(np.percentile(snr, 10)), bad
+
+
+def detect_dropouts(ref: np.ndarray, out: np.ndarray, rate: int) -> dict:
+    """Find intervals where the reference is active but output is silent."""
+    block = max(4, int(0.005 * rate))  # 5 ms
+    ch = min(ref.shape[1], out.shape[1])
+    rm = np.mean(ref[:, :ch], axis=1)
+    om = np.mean(out[:, :ch], axis=1)
+    br = block_rms(rm[:, None], block)[:, 0]
+    bo = block_rms(om[:, None], block)[:, 0]
+    n = min(len(br), len(bo))
+    br, bo = br[:n], bo[:n]
+    active = br > 10 ** (-45.0 / 20.0)
+    silent = bo < np.maximum(10 ** (-70.0 / 20.0), br * 10 ** (-40.0 / 20.0))
+    mask = active & silent
+
+    events: list[dict] = []
+    i = 0
+    while i < n:
+        if not mask[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and mask[j]:
+            j += 1
+        if j - i >= 2:
+            events.append({
+                "start_ms": i * block / rate * 1000.0,
+                "duration_ms": (j - i) * block / rate * 1000.0,
+            })
+        i = j
+
+    total = float(sum(e["duration_ms"] for e in events))
+    max_d = max((e["duration_ms"] for e in events), default=0.0)
+    return {
+        "dropout_events": events[:200],
+        "dropout_count": len(events),
+        "dropout_total_ms": total,
+        "dropout_max_ms": max_d,
+    }
+
+
+def detect_zero_runs(out: np.ndarray, ref: np.ndarray, rate: int) -> dict:
+    """Runs of exact digital zeros longer than 1 ms while reference is active."""
+    block = max(1, int(0.001 * rate))
+    ch = min(out.shape[1], ref.shape[1])
+    om = np.max(np.abs(out[:, :ch]), axis=1)
+    rm = np.max(np.abs(ref[:, :ch]), axis=1)
+    active = block_rms(rm[:, None], block)[:, 0] > 10 ** (-50.0 / 20.0)
+    zero = block_rms(om[:, None], block)[:, 0] == 0.0
+    mask = active & zero
+    n = len(mask)
+    total = 0
+    events = 0
+    i = 0
+    while i < n:
+        if not mask[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and mask[j]:
+            j += 1
+        if j - i >= 1:
+            events += 1
+            total += (j - i) * block / rate * 1000.0
+        i = j
+    return {"digital_silence_events": events, "digital_silence_total_ms": float(total)}
+
+
+def detect_clicks(error: np.ndarray, rate: int) -> dict:
+    """Broadband impulses in the error signal after alignment."""
+    if error.size == 0:
+        return {"click_count": 0, "click_max_dbfs": -200.0}
+    nyq = rate / 2.0
+    cutoff = min(6000.0, nyq * 0.8)
+    if cutoff <= 0 or cutoff >= nyq:
+        return {"click_count": 0, "click_max_dbfs": -200.0}
+    try:
+        sos = signal.butter(6, cutoff / nyq, btype="highpass", output="sos")
+        hp = signal.sosfiltfilt(sos, error, axis=0)
+    except Exception:
+        hp = error
+    count = 0
+    peak = 0.0
+    dist = max(1, int(0.002 * rate))
+    for c in range(hp.shape[1]):
+        a = np.abs(hp[:, c])
+        med = float(np.median(a))
+        mad = float(np.median(np.abs(a - med))) + 1e-12
+        floor = 10 ** (-80.0 / 20.0)
+        threshold = max(floor, med + 10.0 * mad)
+        peaks, props = signal.find_peaks(a, height=threshold, distance=dist)
+        count += int(len(peaks))
+        if len(peaks):
+            peak = max(peak, float(np.max(props["peak_heights"])))
+    return {"click_count": count, "click_max_dbfs": db(peak)}
+
+
+def estimate_thd(x: np.ndarray, freq: float, rate: int, harmonics: int = 8) -> tuple[float, float]:
+    """Least-squares THD / THD+N for a known sine frequency."""
+    n_win = 4096
+    hop = 2048
+    thd_vals: list[float] = []
+    thdn_vals: list[float] = []
+    if x.shape[0] < n_win:
+        return float("nan"), float("nan")
+    t = np.arange(n_win, dtype=np.float64) / rate
+    cols = [np.ones(n_win)]
+    for k in range(1, harmonics + 1):
+        w = 2.0 * np.pi * freq * k * t
+        cols.append(np.sin(w))
+        cols.append(np.cos(w))
+    A = np.column_stack(cols)
+    for start in range(0, x.shape[0] - n_win + 1, hop):
+        seg = x[start:start + n_win]
+        if rms(seg) < 10 ** (-50.0 / 20.0):
+            continue
+        coef, *_ = np.linalg.lstsq(A, seg, rcond=None)
+        fund = float(coef[1] ** 2 + coef[2] ** 2)
+        if fund <= 1e-12:
+            continue
+        harm = 0.0
+        for k in range(2, harmonics + 1):
+            idx = 1 + 2 * (k - 1)
+            harm += float(coef[idx] ** 2 + coef[idx + 1] ** 2)
+        resid = seg - A @ coef
+        noise = float(np.mean(resid ** 2))
+        fund_ms = fund / 2.0
+        harm_ms = harm / 2.0
+        thd_vals.append(100.0 * math.sqrt(max(0.0, harm_ms) / fund_ms))
+        thdn_vals.append(100.0 * math.sqrt(max(0.0, harm_ms + noise) / fund_ms))
+    if not thd_vals:
+        return float("nan"), float("nan")
+    return float(np.median(thd_vals)), float(np.median(thdn_vals))
+
+
+def channel_swap_score(ref: np.ndarray, out: np.ndarray) -> Optional[bool]:
+    if ref.shape[1] < 2 or out.shape[1] < 2:
+        return None
+    n = min(ref.shape[0], out.shape[0])
+    if n < 100:
+        return None
+    same = 0.0
+    cross = 0.0
+    for c in range(min(ref.shape[1], out.shape[1])):
+        a = ref[:n, c]
+        same += abs(float(np.dot(a, out[:n, c]))) / (np.linalg.norm(a) * np.linalg.norm(out[:n, c]) + 1e-12)
+        other = (c + 1) % ref.shape[1]
+        cross += abs(float(np.dot(a, out[:n, other]))) / (np.linalg.norm(a) * np.linalg.norm(out[:n, other]) + 1e-12)
+    return cross > same * 1.25
+
+
+def estimate_drift(ref: np.ndarray, out: np.ndarray, coarse: int, rate: int) -> tuple[Optional[float], list[dict]]:
+    """Estimate lag slope in ppm using windowed cross-correlation."""
+    win_s = 0.4
+    step_s = 0.5
+    points: list[dict] = []
+    start = 0.5
+    duration = min(ref.shape[0], out.shape[0]) / rate
+    while start + win_s < duration:
+        lag, quality = _corr_lag(ref, out, coarse, rate, start_s=start,
+                                 win_s=win_s, margin_s=0.01)
+        if quality > 0.35:
+            points.append({"t_s": start + win_s / 2.0, "lag": lag, "quality": quality})
+        start += step_s
+    if len(points) < 3:
+        return None, points[:100]
+    t = np.array([p["t_s"] for p in points], dtype=np.float64)
+    lag = np.array([p["lag"] for p in points], dtype=np.float64)
+    # Robust-ish: use median slope of adjacent pairs as well as polyfit.
+    slopes = np.diff(lag) / np.diff(t)
+    slope = float(np.median(slopes)) if slopes.size else 0.0
+    ppm = slope * 1e6
+    # A real audio clock is within a few hundred ppm.  Larger values here are
+    # almost always period-ambiguity in a single tone / dropout jump, not drift.
+    if abs(ppm) > 100000.0:
+        ppm = None
+    return ppm, points[:100]
+
+
+# ---------------------------------------------------------------------------
+# Main analysis
+# ---------------------------------------------------------------------------
+
+def analyze(reference: str | Path, output: str | Path, tones: list[float] | None = None,
+            stats_path: str | Path | None = None, proxy_path: str | Path | None = None,
+            plot: str | Path | None = None,
+            reference_offset_s: float = 0.0,
+            latency_offset_s: float = 0.0,
+            telemetry_path: str | Path | None = None,
+            audio_meta_path: str | Path | None = None,
+            diagnostics_plot: str | Path | None = None,
+            marker_events_path: str | Path | None = None) -> dict[str, Any]:
+    rate_ref, ref = load_wav(reference)
+    rate_out, out = load_wav(output)
+    if rate_ref != rate_out:
+        raise ValueError(f"sample rate mismatch: reference {rate_ref}, output {rate_out}")
+
+    if reference_offset_s > 0:
+        shift = int(round(reference_offset_s * rate_ref))
+        if shift >= ref.shape[0]:
+            shift = max(0, ref.shape[0] - 1)
+        ref = ref[shift:]
+
+    result: dict[str, Any] = {
+        "reference": str(reference),
+        "output": str(output),
+        "reference_offset_s": float(reference_offset_s),
+        "sample_rate": rate_ref,
+        "reference_frames": int(ref.shape[0]),
+        "output_frames": int(out.shape[0]),
+        "reference_channels": int(ref.shape[1]),
+        "output_channels": int(out.shape[1]),
+    }
+
+    ch = min(ref.shape[1], out.shape[1])
+    ref = ref[:, :ch]
+    out = out[:, :ch]
+    if out.shape[0] == 0 or np.max(np.abs(out)) == 0.0:
+        result.update({
+            "ok": False,
+            "grade": "F",
+            "error": "output contains no audio",
+            "snr_db": -200.0,
+            "median_seg_snr_db": -20.0,
+            "dropout_total_ms": float(out.shape[0] / rate_ref * 1000.0),
+            "click_count": 0,
+            "latency_ms": None,
+            "receiver_stats": read_json(stats_path),
+            "netem_stats": read_json(proxy_path),
+        })
+        return result
+
+    # The test backend keeps calling the audio callback after the sender
+    # stops.  Trim that trailing digital silence so it is not mistaken for a
+    # dropout; leading silence is handled by the alignment lag.
+    active_end = active_end_sample(out, rate_ref)
+    if 0 < active_end < out.shape[0]:
+        result["trailing_silence_trimmed_frames"] = int(result["output_frames"] - active_end)
+        out = out[:active_end]
+    lag, corr_quality = find_global_lag(ref, out, rate_ref)
+    result["correlation_quality"] = corr_quality
+    track = lag_track(ref, out, lag, rate_ref)
+    result["lag_track"] = track[:200]
+
+    # Trim to the aligned overlap.
+    if lag >= 0:
+        n = min(ref.shape[0], out.shape[0] - lag)
+        r = ref[:n]
+        o = out[lag:lag + n]
+    else:
+        n = min(ref.shape[0] + lag, out.shape[0])
+        r = ref[-lag:-lag + n]
+        o = out[:n]
+    if n <= 0:
+        result.update({"ok": False, "grade": "F", "error": "no overlap after alignment"})
+        return result
+
+    skip = min(int(0.10 * rate_ref), max(0, n // 4))
+    rc = r[skip:n - skip] if n - 2 * skip > 0 else r
+    oc = o[skip:n - skip] if n - 2 * skip > 0 else o
+
+    # Per-channel gain alignment; report gain deviation as a check.
+    gains = []
+    err = np.zeros_like(oc)
+    for c in range(ch):
+        denom = float(np.dot(rc[:, c], rc[:, c])) + 1e-20
+        gain = float(np.dot(oc[:, c], rc[:, c]) / denom)
+        gains.append(gain)
+        err[:, c] = oc[:, c] - gain * rc[:, c]
+    sig_pow = float(np.mean(np.square(rc)))
+    err_pow = float(np.mean(np.square(err)))
+    snr_db = 10.0 * math.log10(max(sig_pow, 1e-20) / max(err_pow, 1e-20))
+    track_local = [{"t_s": p["t_s"], "lag": p["lag"] - lag, "quality": p["quality"]}
+                   for p in track]
+    seg_med, seg_p10, bad_blocks, unaligned_blocks = segmental_snr_aligned(
+        r, o, rate_ref, track_local)
+
+    dropouts = detect_dropouts(r, o, rate_ref)
+    zeros = detect_zero_runs(o, r, rate_ref)
+    clicks = detect_clicks(err, rate_ref)
+    drift_ppm, drift_points = estimate_drift(ref, out, lag, rate_ref)
+    swap = channel_swap_score(rc, oc)
+    if swap is not None:
+        swap = bool(swap)
+
+    result.update({
+        "alignment_lag_samples": int(lag),
+        # The harness starts the receiver before the sender so the first
+        # packets are not missed.  Subtract that deliberate launch offset so
+        # the reported latency describes the audio path, not the test rig.
+        "latency_ms": (lag / rate_ref - latency_offset_s) * 1000.0,
+        "latency_offset_s": float(latency_offset_s),
+        "gains": [float(g) for g in gains],
+        "gain_db": [db(abs(float(g))) for g in gains],
+        "snr_db": float(snr_db),
+        "median_seg_snr_db": float(seg_med),
+        "p10_seg_snr_db": float(seg_p10),
+        "bad_segment_count": int(bad_blocks),
+        "unaligned_segment_count": int(unaligned_blocks),
+        "drift_ppm": drift_ppm,
+        "drift_points": drift_points,
+        "peak_dbfs": db(float(np.max(np.abs(o)))),
+        "rms_dbfs": db(rms(o)),
+        "active_ratio": float(np.mean(block_rms(np.mean(o, axis=1)[:, None], max(1, int(0.01 * rate_ref)))[:, 0]
+                                   > 10 ** (-60.0 / 20.0))) if o.size else 0.0,
+        "clipping_pct": float(100.0 * np.mean(np.abs(o) >= 0.999)),
+        "dc_offset": float(np.mean(o)),
+        "channel_swap": swap,
+        "best_tail_match": best_tail_match(ref, out, rate_ref),
+        **dropouts,
+        **zeros,
+        **clicks,
+    })
+
+    if tones:
+        thd_list = []
+        thdn_list = []
+        for c in range(ch):
+            f = tones[c] if c < len(tones) else tones[0]
+            thd, thdn = estimate_thd(oc[:, c], float(f), rate_ref)
+            thd_list.append(thd)
+            thdn_list.append(thdn)
+        result["thd_percent"] = float(np.nanmedian(thd_list)) if thd_list else None
+        result["thd_n_percent"] = float(np.nanmedian(thdn_list)) if thdn_list else None
+        result["thd_per_channel_percent"] = thd_list
+    else:
+        result["thd_percent"] = None
+        result["thd_n_percent"] = None
+
+    result["buffer_telemetry"] = analyze_buffer_telemetry(telemetry_path, rate_ref)
+    result["pitch"] = analyze_pitch(out, rate_ref, tones)
+    result["marker_latency"] = analyze_marker_latency(marker_events_path, telemetry_path,
+                                                       out, rate_ref)
+    result["audio_meta"] = read_json(audio_meta_path)
+    if diagnostics_plot and result["buffer_telemetry"].get("telemetry_available"):
+        try:
+            make_diagnostics_plot(Path(diagnostics_plot), result["buffer_telemetry"],
+                                  result.get("pitch", {}), result)
+        except Exception as exc:
+            result["diagnostics_plot_error"] = str(exc)
+
+    # Receiver counters.
+    stats = read_json(stats_path)
+    result["receiver_stats"] = stats
+    if stats:
+        for key in ("packets_rx", "packets_lost", "recovered", "dups", "reorders",
+                    "underruns", "src_starved", "frames_rx", "buf_min", "buf_max"):
+            if key in stats:
+                result[key] = stats[key]
+        lost = stats.get("packets_lost", 0) or 0
+        recovered = stats.get("recovered", 0) or 0
+        result["fec_recovery_ratio"] = (recovered / (lost + recovered)) if (lost + recovered) else None
+
+    # Network-emulator counters.
+    if proxy_path:
+        result["netem_stats"] = read_json(proxy_path)
+
+    # Grade / pass-ish summary.
+    result["grade"] = grade(result)
+    result["ok"] = result["grade"] not in ("F",)
+
+    if plot:
+        try:
+            make_plot(Path(plot), r, o, err, result, rate_ref)
+        except Exception as exc:  # plotting is best-effort
+            result["plot_error"] = str(exc)
+
+    return result
+
+
+def grade(r: dict[str, Any]) -> str:
+    snr = r.get("median_seg_snr_db", -20.0)
+    dropout = r.get("dropout_total_ms", 1e9)
+    clicks = r.get("click_count", 1e9)
+    if dropout < 20 and clicks <= 1 and snr >= 60:
+        return "A"
+    if dropout < 100 and clicks <= 5 and snr >= 40:
+        return "B"
+    if dropout < 250 and clicks <= 25 and snr >= 25:
+        return "C"
+    if dropout < 1000 and snr >= 15:
+        return "D"
+    return "F"
+
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+def summary(result: dict[str, Any]) -> str:
+    def fmt(v: Any, nd: int = 2) -> str:
+        if v is None:
+            return "-"
+        if isinstance(v, float):
+            if not math.isfinite(v):
+                return "-"
+            return f"{v:.{nd}f}"
+        return str(v)
+
+    lines = [
+        f"grade={result.get('grade')}  snr={fmt(result.get('snr_db'), 1)} dB  "
+        f"segSNR={fmt(result.get('median_seg_snr_db'), 1)} dB  "
+        f"dropout={fmt(result.get('dropout_total_ms'), 1)} ms  "
+        f"clicks={fmt(result.get('click_count'))}  "
+        f"THD+N={fmt(result.get('thd_n_percent'), 3)}%  "
+        f"latency={fmt(result.get('latency_ms'), 1)} ms  "
+        f"drift={fmt(result.get('drift_ppm'), 1)} ppm",
+    ]
+    if result.get("receiver_stats"):
+        s = result["receiver_stats"]
+        lines.append(
+            f"receiver: pkts={s.get('packets_rx')} lost={s.get('packets_lost')} "
+            f"recovered={s.get('recovered')} underruns={s.get('underruns')} "
+            f"src_starved={s.get('src_starved')}"
+        )
+    if result.get("netem_stats"):
+        n = result["netem_stats"]
+        lines.append(
+            f"netem: recv={n.get('received')} sent={n.get('sent')} "
+            f"loss={n.get('dropped_loss')} burst={n.get('dropped_burst')} "
+            f"blackout={n.get('dropped_blackout')} outage={n.get('dropped_outage')} "
+            f"dup={n.get('duplicated')} corrupt={n.get('corrupted')} trunc={n.get('truncated')}"
+        )
+    pitch = result.get("pitch") or {}
+    if pitch.get("pitch_available"):
+        lines.append(f"pitch: median={fmt(pitch.get('pitch_cents_abs_median'), 3)} ct "
+                     f"max={fmt(pitch.get('pitch_cents_abs_max'), 3)} ct")
+    ml = result.get("marker_latency") or {}
+    if ml.get("marker_latency_available"):
+        lines.append(f"marker latency: median={fmt(ml.get('latency_median_ms'))} ms "
+                     f"p95={fmt(ml.get('latency_p95_ms'))} ms")
+    tm = result.get("buffer_telemetry") or {}
+    if tm.get("telemetry_available"):
+        lines.append(f"buffer: min={fmt(tm.get('min_total_after_settle'), 0)} "
+                     f"empty-after-settle={tm.get('empty_after_settle')} "
+                     f"ratio-pp={fmt(tm.get('ratio_peak_to_peak_ppm'), 1)} ppm")
+    return "\n".join(lines)
+
+
+def markdown(result: dict[str, Any], title: str = "Audio quality") -> str:
+    rows = [
+        ("Grade", result.get("grade")),
+        ("SNR (dB)", result.get("snr_db")),
+        ("Median segmental SNR (dB)", result.get("median_seg_snr_db")),
+        ("P10 segmental SNR (dB)", result.get("p10_seg_snr_db")),
+        ("THD+N (%)", result.get("thd_n_percent")),
+        ("Dropout total (ms)", result.get("dropout_total_ms")),
+        ("Dropout events", result.get("dropout_count")),
+        ("Digital silence (ms)", result.get("digital_silence_total_ms")),
+        ("Clicks", result.get("click_count")),
+        ("Max click (dBFS)", result.get("click_max_dbfs")),
+        ("Latency (ms)", result.get("latency_ms")),
+        ("Drift (ppm)", result.get("drift_ppm")),
+        ("Peak (dBFS)", result.get("peak_dbfs")),
+        ("RMS (dBFS)", result.get("rms_dbfs")),
+        ("Clipping (%)", result.get("clipping_pct")),
+        ("Channel swap", result.get("channel_swap")),
+    ]
+    out = [f"### {title}", "", "| Metric | Value |", "|---|---:|"]
+    for name, value in rows:
+        if isinstance(value, float):
+            value = f"{value:.4f}"
+        out.append(f"| {name} | {value} |")
+    return "\n".join(out)
+
+
+def make_plot(path: Path, ref: np.ndarray, out: np.ndarray, err: np.ndarray,
+              result: dict[str, Any], rate: int) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    # Downsample for a compact plot.
+    n = min(ref.shape[0], out.shape[0], err.shape[0])
+    if n <= 0:
+        return
+    step = max(1, rate // 4000)
+    t = np.arange(0, n, step) / rate
+    mono_r = np.mean(ref[:n:step], axis=1)
+    mono_o = np.mean(out[:n:step], axis=1)
+    mono_e = np.mean(err[:n:step], axis=1)
+
+    fig, axs = plt.subplots(3, 1, figsize=(12, 8), sharex=True)
+    try:
+        axs[0].plot(t, mono_r, label="reference", alpha=0.7)
+        axs[0].plot(t[:min(len(t), len(mono_o))], mono_o[:len(t)], label="output", alpha=0.7)
+        axs[0].set_ylabel("amplitude")
+        axs[0].legend(loc="upper right")
+        axs[0].set_title(f"ULLLAS capture: grade {result.get('grade')}")
+        axs[1].plot(t[:len(mono_e)], mono_e, color="tab:red")
+        axs[1].set_ylabel("error")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            axs[2].specgram(mono_o, Fs=rate, NFFT=1024, noverlap=768, cmap="magma")
+        axs[2].set_ylabel("frequency")
+        axs[2].set_xlabel("time (s)")
+        fig.tight_layout()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=120)
+    finally:
+        plt.close(fig)
+
+
+def make_diagnostics_plot(path: Path, tm: dict[str, Any], pitch: dict[str, Any],
+                          result: dict[str, Any]) -> None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    series = tm.get("series", {})
+    t = np.array(series.get("t", []), dtype=float)
+    if t.size == 0:
+        return
+    total = np.array(series.get("total", []), dtype=float)
+    avail = np.array(series.get("avail", []), dtype=float)
+    fifo = np.array(series.get("fifo", []), dtype=float)
+    ratio = np.array(series.get("ratio", []), dtype=float)
+
+    fig, axs = plt.subplots(3, 1, figsize=(12, 8), sharex=True)
+    try:
+        axs[0].plot(t[:len(total)], total, label="total buffered")
+        axs[0].plot(t[:len(avail)], avail, label="ring avail", alpha=0.7)
+        axs[0].plot(t[:len(fifo)], fifo, label="SRC FIFO", alpha=0.7)
+        axs[0].axhline(tm.get("target_frames", 0), color="k", ls="--", lw=1, label="target")
+        axs[0].axvline(tm.get("settle_s", 0), color="tab:green", ls=":", label="settled")
+        axs[0].set_ylabel("frames")
+        axs[0].legend(loc="upper right")
+        axs[0].set_title(f"ULLLAS buffer/pitch diagnostics: grade {result.get('grade')}")
+
+        axs[1].plot(t[:len(ratio)], ratio)
+        axs[1].set_ylabel("SRC ratio")
+        axs[1].axhline(1.0, color="k", lw=0.5)
+
+        ps = pitch.get("pitch_series", {})
+        pt = np.array(ps.get("t", []), dtype=float)
+        pc = np.array(ps.get("cents", []), dtype=float)
+        if pt.size and pc.ndim == 2:
+            for c in range(pc.shape[1]):
+                axs[2].plot(pt, pc[:, c], label=f"ch{c}")
+            axs[2].legend(loc="upper right")
+        axs[2].set_ylabel("pitch deviation (cents)")
+        axs[2].set_xlabel("time (s)")
+        fig.tight_layout()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=120)
+    finally:
+        plt.close(fig)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--reference", required=True)
+    ap.add_argument("--output", required=True)
+    ap.add_argument("--tones", default="", help="comma-separated probe frequencies")
+    ap.add_argument("--stats", default="")
+    ap.add_argument("--proxy", default="")
+    ap.add_argument("--telemetry", default="")
+    ap.add_argument("--audio-meta", default="")
+    ap.add_argument("--marker-events", default="")
+    ap.add_argument("--json", default="")
+    ap.add_argument("--markdown", default="")
+    ap.add_argument("--plot", default="")
+    ap.add_argument("--diagnostics-plot", default="")
+    args = ap.parse_args(argv)
+
+    tones = [float(x) for x in args.tones.split(",") if x.strip()] if args.tones else None
+    result = analyze(args.reference, args.output, tones=tones,
+                     stats_path=args.stats or None, proxy_path=args.proxy or None,
+                     plot=args.plot or None,
+                     telemetry_path=args.telemetry or None,
+                     audio_meta_path=args.audio_meta or None,
+                     diagnostics_plot=args.diagnostics_plot or None,
+                     marker_events_path=args.marker_events or None)
+    print(summary(result))
+    if args.json:
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(jsonable(result), indent=2, allow_nan=True), encoding="utf-8")
+    if args.markdown:
+        Path(args.markdown).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.markdown).write_text(markdown(result) + "\n", encoding="utf-8")
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

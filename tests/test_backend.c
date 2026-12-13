@@ -1,0 +1,785 @@
+/*
+ * Headless "null" audio backend for the ULLLAS test suite.
+ *
+ * It implements the normal AudioBackend vtable but instead of talking to a
+ * sound card it:
+ *   - feeds the sender from a WAV file (or a deterministic multi-tone signal)
+ *   - records the receiver's output to a WAV file
+ *   - calls the audio callback at the configured buffer/sample-rate cadence
+ *
+ * This means the real main.c sender/receiver loops, UDP code, jitter buffer,
+ * PLC, FEC and drift SRC all run unchanged on headless CI machines.
+ *
+ * Configuration is via environment variables so the production CLI and the
+ * wire protocol stay unchanged:
+ *   ULLLAS_TEST_WAV_IN       input WAV (16/24/32-bit PCM or float32/64)
+ *   ULLLAS_TEST_WAV_OUT      output WAV (32-bit PCM)
+ *   ULLLAS_TEST_DURATION     seconds before the backend asks main() to stop
+ *   ULLLAS_TEST_TX_CLOCK_PPM sender clock error (positive = faster)
+ *   ULLLAS_TEST_RX_CLOCK_PPM receiver clock error (positive = faster)
+ *   ULLLAS_TEST_CLOCK_PPM    fallback for both roles
+ *   ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S  gradual clock change (temperature drift)
+ *   ULLLAS_TEST_AUDIO_STATS  actual callback/frame/clock summary JSON
+ *   ULLLAS_TEST_MARKER_EVERY_MS  inject a click every N ms (latency probe)
+ *   ULLLAS_TEST_MARKER_EVENTS    sender click wall-clock event log
+ *   ULLLAS_TEST_JITTER_MS    extra callback delay added with probability ...
+ *   ULLLAS_TEST_JITTER_PROB  ... this probability per callback (0..1)
+ *   ULLLAS_TEST_SEED         deterministic jitter seed
+ *   ULLLAS_TEST_VERBOSE      print one JSON summary line at finish
+ */
+
+#include "audio.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+typedef HANDLE test_thread_t;
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+#include <unistd.h>
+typedef pthread_t test_thread_t;
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define TEST_MAX_CHANNELS 16
+
+typedef struct {
+    int      channels;
+    int      sample_rate;
+    int      bits;
+    int      is_float;
+    int64_t  frames;
+    int32_t *data; /* interleaved, requested channel count */
+} TestWav;
+
+typedef struct {
+    AudioBackend ab;
+
+    int is_sender;
+    int channels;
+    int sample_rate;
+    int buffer_size;
+    int num_in;
+    int num_out;
+
+    audio_callback_t callback;
+    void            *userdata;
+
+    /* Input (sender). */
+    TestWav  wav;
+    int      have_wav;
+    int64_t  in_pos;
+
+    /* Output (receiver). */
+    FILE    *out_file;
+    long     out_data_size_pos;
+    uint64_t out_frames;
+    uint64_t out_bytes;
+
+    /* Callback scratch. */
+    int32_t  *in_scratch;   /* num_in * buffer_size */
+    int32_t  *out_scratch;  /* num_out * buffer_size */
+    int32_t **in_planar;
+    int32_t **out_planar;
+    int32_t  *interleaved;
+
+    /* Thread + pacing. */
+    test_thread_t thread;
+    int           thread_valid;
+    volatile int  running;
+    volatile int  finished;
+    double        duration;
+    double        period;
+    double        clock_scale;
+    double        clock_ppm;
+    double        clock_ramp_ppm_per_s;
+    double        wall_start;
+    double        wall_end;
+    double        jitter_ms;
+    double        jitter_prob;
+    unsigned int  rng;
+    double        start_time;
+    double        next_time;
+
+    uint64_t callbacks;
+    uint64_t late_callbacks;
+    uint64_t input_underruns;
+    uint64_t jitter_events;
+
+    /* Latency markers (sender only). */
+    uint64_t marker_interval_frames;
+    uint64_t next_marker_frame;
+    uint64_t marker_count;
+    FILE    *marker_events;
+} TestBackend;
+
+static volatile int g_test_done = 0;
+
+int test_backend_should_stop(void) {
+    return g_test_done;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Small platform helpers                                                 */
+/* ---------------------------------------------------------------------- */
+
+static double now_seconds(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    static int           have_freq = 0;
+    if (!have_freq) {
+        QueryPerformanceFrequency(&freq);
+        have_freq = 1;
+    }
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+double test_backend_now_seconds(void) {
+    return now_seconds();
+}
+
+static void sleep_until(double deadline) {
+    for (;;) {
+        double remaining = deadline - now_seconds();
+        if (remaining <= 0.0) return;
+#ifdef _WIN32
+        if (remaining > 0.003) {
+            Sleep((DWORD)((remaining - 0.001) * 1000.0));
+        } else if (remaining > 0.0002) {
+            Sleep(0);
+        } else {
+            YieldProcessor();
+        }
+#else
+        if (remaining > 0.003) {
+            struct timespec ts;
+            ts.tv_sec  = (time_t)(remaining - 0.001);
+            ts.tv_nsec = (long)(((remaining - 0.001) - (double)ts.tv_sec) * 1e9);
+            nanosleep(&ts, NULL);
+        } else if (remaining > 0.0002) {
+            sched_yield();
+        } else {
+            /* Busy-wait the last fraction of a millisecond so a 64/128 frame
+             * callback is not rounded to the OS scheduler tick. */
+        }
+#endif
+    }
+}
+
+/* ---------------------------------------------------------------------- */
+/* WAV input                                                              */
+/* ---------------------------------------------------------------------- */
+
+static uint16_t rd_u16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int32_t clamp_i32(double v) {
+    if (v > 2147483647.0) return 2147483647;
+    if (v < -2147483648.0) return (int32_t)-2147483647 - 1;
+    return (int32_t)llround(v);
+}
+
+static void wav_free(TestWav *w) {
+    free(w->data);
+    memset(w, 0, sizeof(*w));
+}
+
+static int wav_load(const char *path, int want_channels, int want_rate, TestWav *out) {
+    memset(out, 0, sizeof(*out));
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "test backend: cannot open input WAV '%s'\n", path);
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+    long sz = ftell(f);
+    if (sz < 44) {
+        fclose(f);
+        fprintf(stderr, "test backend: input WAV too small\n");
+        return -1;
+    }
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return -1;
+    }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+
+    if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
+        free(buf);
+        fprintf(stderr, "test backend: '%s' is not a RIFF/WAVE file\n", path);
+        return -1;
+    }
+
+    int      file_ch = 0, file_rate = 0, bits = 0, is_float = 0;
+    const uint8_t *data = NULL;
+    size_t   data_len   = 0;
+
+    size_t pos = 12;
+    while (pos + 8 <= (size_t)sz) {
+        const uint8_t *id  = buf + pos;
+        uint32_t       len = rd_u32(buf + pos + 4);
+        pos += 8;
+        if (len > (uint32_t)((size_t)sz - pos)) len = (uint32_t)((size_t)sz - pos);
+
+        if (memcmp(id, "fmt ", 4) == 0 && len >= 16) {
+            const uint8_t *p = buf + pos;
+            int format = rd_u16(p);
+            file_ch    = rd_u16(p + 2);
+            file_rate  = (int)rd_u32(p + 4);
+            bits       = rd_u16(p + 14);
+            if (format == 0xFFFE && len >= 40) {
+                format = rd_u16(p + 24); /* first two bytes of the SubFormat GUID */
+            }
+            if (format == 1) {
+                is_float = 0;
+            } else if (format == 3) {
+                is_float = 1;
+            } else {
+                fprintf(stderr, "test backend: unsupported WAV format %d\n", format);
+                free(buf);
+                return -1;
+            }
+        } else if (memcmp(id, "data", 4) == 0) {
+            data     = buf + pos;
+            data_len = len;
+        }
+        pos += len + (len & 1u);
+    }
+
+    if (!data || file_ch < 1 || file_rate < 1) {
+        free(buf);
+        fprintf(stderr, "test backend: WAV is missing fmt/data chunks\n");
+        return -1;
+    }
+    if (file_ch < want_channels) {
+        free(buf);
+        fprintf(stderr, "test backend: WAV has %d channels, need %d\n", file_ch, want_channels);
+        return -1;
+    }
+    if (file_rate != want_rate) {
+        free(buf);
+        fprintf(stderr, "test backend: WAV rate %d != requested %d\n", file_rate, want_rate);
+        return -1;
+    }
+    if (!((bits == 16) || (bits == 24) || (bits == 32))) {
+        free(buf);
+        fprintf(stderr, "test backend: unsupported WAV bit depth %d\n", bits);
+        return -1;
+    }
+
+    size_t bytes_per  = (size_t)(bits / 8);
+    size_t frame_size = bytes_per * (size_t)file_ch;
+    size_t frames     = frame_size ? data_len / frame_size : 0;
+    if (frames == 0) {
+        free(buf);
+        fprintf(stderr, "test backend: input WAV has no frames\n");
+        return -1;
+    }
+
+    int32_t *conv = (int32_t *)malloc(frames * (size_t)want_channels * sizeof(int32_t));
+    if (!conv) {
+        free(buf);
+        return -1;
+    }
+
+    for (size_t i = 0; i < frames; i++) {
+        const uint8_t *fp = data + i * frame_size;
+        for (int ch = 0; ch < want_channels; ch++) {
+            const uint8_t *sp = fp + (size_t)ch * bytes_per;
+            int32_t        v;
+            if (is_float) {
+                double d;
+                if (bits == 32) {
+                    uint32_t u = rd_u32(sp);
+                    float    fl;
+                    memcpy(&fl, &u, sizeof(fl));
+                    d = (double)fl;
+                } else {
+                    uint64_t u = (uint64_t)rd_u32(sp) | ((uint64_t)rd_u32(sp + 4) << 32);
+                    double   dd;
+                    memcpy(&dd, &u, sizeof(dd));
+                    d = dd;
+                }
+                v = clamp_i32(d * 2147483648.0);
+            } else if (bits == 16) {
+                int16_t s = (int16_t)rd_u16(sp);
+                v         = (int32_t)((uint32_t)(int32_t)s << 16);
+            } else if (bits == 24) {
+                uint32_t u = (uint32_t)sp[0] | ((uint32_t)sp[1] << 8) | ((uint32_t)sp[2] << 16);
+                if (u & 0x800000u) u |= 0xFF000000u;
+                v = (int32_t)(u << 8);
+            } else {
+                v = (int32_t)rd_u32(sp);
+            }
+            conv[i * (size_t)want_channels + ch] = v;
+        }
+    }
+
+    free(buf);
+    out->channels    = want_channels;
+    out->sample_rate = file_rate;
+    out->bits        = bits;
+    out->is_float    = is_float;
+    out->frames      = (int64_t)frames;
+    out->data        = conv;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* WAV output                                                             */
+/* ---------------------------------------------------------------------- */
+
+static void wr_u16(FILE *f, uint16_t v) {
+    uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)};
+    fwrite(b, 1, 2, f);
+}
+
+static void wr_u32(FILE *f, uint32_t v) {
+    uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
+    fwrite(b, 1, 4, f);
+}
+
+static int wav_out_open(TestBackend *tb, const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "test backend: cannot create output WAV '%s'\n", path);
+        return -1;
+    }
+    uint32_t byte_rate   = (uint32_t)tb->sample_rate * (uint32_t)tb->channels * 4u;
+    uint16_t block_align = (uint16_t)(tb->channels * 4);
+
+    fwrite("RIFF", 1, 4, f);
+    wr_u32(f, 0); /* patched at close */
+    fwrite("WAVEfmt ", 1, 8, f);
+    wr_u32(f, 16);
+    wr_u16(f, 1); /* PCM */
+    wr_u16(f, (uint16_t)tb->channels);
+    wr_u32(f, (uint32_t)tb->sample_rate);
+    wr_u32(f, byte_rate);
+    wr_u16(f, block_align);
+    wr_u16(f, 32);
+    fwrite("data", 1, 4, f);
+    wr_u32(f, 0); /* patched at close */
+
+    tb->out_file           = f;
+    tb->out_data_size_pos  = 40;
+    tb->out_frames         = 0;
+    tb->out_bytes          = 0;
+    return 0;
+}
+
+static void wav_out_close(TestBackend *tb) {
+    if (!tb->out_file) return;
+    FILE *f = tb->out_file;
+    uint32_t data_bytes = (uint32_t)(tb->out_bytes > 0xFFFFFFFFull ? 0xFFFFFFFFull : tb->out_bytes);
+    uint32_t riff_bytes = data_bytes + 36u;
+    fseek(f, 4, SEEK_SET);
+    wr_u32(f, riff_bytes);
+    fseek(f, tb->out_data_size_pos, SEEK_SET);
+    wr_u32(f, data_bytes);
+    fclose(f);
+    tb->out_file = NULL;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Signal generation                                                      */
+/* ---------------------------------------------------------------------- */
+
+static int32_t test_tone(int channel, int64_t frame, int sample_rate) {
+    double t    = (double)frame / (double)sample_rate;
+    double freq = 997.0 + 211.0 * (double)channel;
+    double fade = 0.010; /* 10 ms fade-in avoids a start click */
+    double env  = 1.0;
+    if (t < fade) env = t / fade;
+    double amp = 0.25 * 2147483647.0;
+    return clamp_i32(sin(2.0 * M_PI * freq * t) * amp * env);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Backend thread                                                         */
+/* ---------------------------------------------------------------------- */
+
+static void fill_inputs(TestBackend *tb, int nframes) {
+    for (int i = 0; i < nframes; i++) {
+        int64_t frame = tb->in_pos + i;
+        int     click = 0;
+        if (tb->marker_interval_frames && (uint64_t)frame == tb->next_marker_frame) {
+            click = 1;
+            if (tb->marker_events) {
+                fprintf(tb->marker_events,
+                        "{\"role\":\"sender\",\"event\":\"marker\",\"index\":%llu,"
+                        "\"frame\":%llu,\"t_wall\":%.6f}\n",
+                        (unsigned long long)tb->marker_count,
+                        (unsigned long long)tb->next_marker_frame, now_seconds());
+                fflush(tb->marker_events);
+            }
+            tb->marker_count++;
+            tb->next_marker_frame += tb->marker_interval_frames;
+        }
+        for (int ch = 0; ch < tb->num_in; ch++) {
+            int32_t v = 0;
+            if (tb->have_wav) {
+                if (frame < tb->wav.frames) {
+                    v = tb->wav.data[frame * (int64_t)tb->num_in + ch];
+                } else {
+                    tb->input_underruns++;
+                }
+            } else {
+                v = test_tone(ch, frame, tb->sample_rate);
+            }
+            if (click) {
+                int64_t nv = (int64_t)v + (int64_t)(0.45 * 2147483647.0);
+                if (nv > 2147483647LL) nv = 2147483647LL;
+                v = (int32_t)nv;
+            }
+            tb->in_planar[ch][i] = v;
+        }
+    }
+    tb->in_pos += nframes;
+}
+
+static void write_outputs(TestBackend *tb, int nframes) {
+    if (!tb->out_file || tb->num_out <= 0) return;
+    for (int i = 0; i < nframes; i++) {
+        for (int ch = 0; ch < tb->num_out; ch++) {
+            tb->interleaved[(size_t)i * (size_t)tb->num_out + (size_t)ch] =
+                tb->out_planar[ch][i];
+        }
+    }
+    size_t samples = (size_t)nframes * (size_t)tb->num_out;
+    size_t written = fwrite(tb->interleaved, sizeof(int32_t), samples, tb->out_file);
+    tb->out_bytes += (uint64_t)written * sizeof(int32_t);
+    tb->out_frames += (uint64_t)(written / (size_t)tb->num_out);
+}
+
+static unsigned int rng_next(TestBackend *tb) {
+    tb->rng = tb->rng * 1664525u + 1013904223u;
+    return tb->rng;
+}
+
+static void backend_thread(TestBackend *tb) {
+    tb->wall_start = now_seconds();
+    tb->start_time = tb->wall_start;
+    tb->next_time  = tb->start_time;
+
+    while (tb->running) {
+        sleep_until(tb->next_time);
+
+        double now = now_seconds();
+        double elapsed = now - tb->wall_start;
+        double scale = tb->clock_scale + tb->clock_ramp_ppm_per_s * elapsed * 1e-6;
+        if (scale < 0.5) scale = 0.5;
+        if (scale > 1.5) scale = 1.5;
+        if (now - tb->next_time > tb->period * 2.0) tb->late_callbacks++;
+        if (now - tb->next_time > tb->period * 8.0) {
+            /* We fell far behind (debugger, suspend, CI hiccup).  Re-anchor
+             * instead of calling the callback in a tight catch-up burst. */
+            tb->next_time = now;
+        }
+
+        int nframes = tb->buffer_size;
+        if (tb->num_in > 0) fill_inputs(tb, nframes);
+        if (tb->num_out > 0) {
+            for (int ch = 0; ch < tb->num_out; ch++) {
+                memset(tb->out_planar[ch], 0, (size_t)nframes * sizeof(int32_t));
+            }
+        }
+
+        if (tb->callback) {
+            tb->callback(tb->num_in > 0 ? (const int32_t *const *)tb->in_planar : NULL,
+                         tb->num_out > 0 ? tb->out_planar : NULL, nframes, tb->userdata);
+        }
+        if (tb->num_out > 0) write_outputs(tb, nframes);
+        tb->callbacks++;
+
+        tb->next_time += tb->period * scale;
+
+        if (tb->jitter_prob > 0.0 && tb->jitter_ms > 0.0) {
+            double r = (double)(rng_next(tb) & 0xFFFFFFu) / (double)0x1000000u;
+            if (r < tb->jitter_prob) {
+                tb->next_time += tb->jitter_ms / 1000.0;
+                tb->jitter_events++;
+            }
+        }
+
+        if (tb->duration > 0.0 && now - tb->start_time >= tb->duration) break;
+    }
+
+    tb->wall_end = now_seconds();
+    tb->running  = 0;
+    tb->finished = 1;
+    g_test_done  = 1;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI backend_thread_entry(LPVOID arg) {
+    backend_thread((TestBackend *)arg);
+    return 0;
+}
+#else
+static void *backend_thread_entry(void *arg) {
+    backend_thread((TestBackend *)arg);
+    return NULL;
+}
+#endif
+
+/* ---------------------------------------------------------------------- */
+/* AudioBackend vtable                                                    */
+/* ---------------------------------------------------------------------- */
+
+static int test_init(AudioBackend *ab, const char *device_name, unsigned int sample_rate, int num_in_ch,
+                     int num_out_ch, int buffer_size, audio_callback_t cb, void *userdata) {
+    (void)device_name;
+    TestBackend *tb = (TestBackend *)ab;
+    memset(&tb->wav, 0, sizeof(tb->wav));
+
+    tb->is_sender   = num_in_ch > 0;
+    tb->channels    = tb->is_sender ? num_in_ch : num_out_ch;
+    tb->num_in      = num_in_ch;
+    tb->num_out     = num_out_ch;
+    tb->sample_rate = (int)sample_rate;
+    tb->buffer_size = buffer_size;
+    tb->callback    = cb;
+    tb->userdata    = userdata;
+    tb->period      = (double)buffer_size / (double)sample_rate;
+
+    if (tb->channels < 1 || tb->channels > TEST_MAX_CHANNELS) {
+        fprintf(stderr, "test backend: bad channel count %d\n", tb->channels);
+        return -1;
+    }
+
+    const char *dur = getenv("ULLLAS_TEST_DURATION");
+    tb->duration    = dur && *dur ? atof(dur) : 0.0;
+    if (tb->duration < 0.0) tb->duration = 0.0;
+
+    const char *ppm = getenv(tb->is_sender ? "ULLLAS_TEST_TX_CLOCK_PPM"
+                                           : "ULLLAS_TEST_RX_CLOCK_PPM");
+    if (!ppm || !*ppm) ppm = getenv("ULLLAS_TEST_CLOCK_PPM");
+    tb->clock_ppm   = ppm && *ppm ? atof(ppm) : 0.0;
+    /* Positive means the converter's sample clock runs fast.  A fast clock
+     * has a shorter callback period. */
+    tb->clock_scale = 1.0 - tb->clock_ppm * 1e-6;
+    if (tb->clock_scale < 0.5) tb->clock_scale = 0.5;
+    if (tb->clock_scale > 1.5) tb->clock_scale = 1.5;
+    const char *ramp = getenv("ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S");
+    tb->clock_ramp_ppm_per_s = ramp && *ramp ? atof(ramp) : 0.0;
+
+    const char *jit_ms = getenv("ULLLAS_TEST_JITTER_MS");
+    const char *jit_pr = getenv("ULLLAS_TEST_JITTER_PROB");
+    tb->jitter_ms      = jit_ms && *jit_ms ? atof(jit_ms) : 0.0;
+    tb->jitter_prob    = jit_pr && *jit_pr ? atof(jit_pr) : 0.0;
+    if (tb->jitter_ms < 0.0) tb->jitter_ms = 0.0;
+    if (tb->jitter_prob < 0.0) tb->jitter_prob = 0.0;
+    if (tb->jitter_prob > 1.0) tb->jitter_prob = 1.0;
+
+    const char *seed = getenv("ULLLAS_TEST_SEED");
+    tb->rng          = seed && *seed ? (unsigned int)strtoul(seed, NULL, 10) : 0x12345678u;
+
+    if (tb->is_sender) {
+        const char *wav_in = getenv("ULLLAS_TEST_WAV_IN");
+        if (wav_in && *wav_in) {
+            if (wav_load(wav_in, num_in_ch, (int)sample_rate, &tb->wav) != 0) return -1;
+            tb->have_wav = 1;
+        }
+        const char *marker_ms = getenv("ULLLAS_TEST_MARKER_EVERY_MS");
+        if (marker_ms && *marker_ms) {
+            double ms = atof(marker_ms);
+            if (ms > 0.0) {
+                tb->marker_interval_frames = (uint64_t)(ms * 0.001 * sample_rate + 0.5);
+                if (tb->marker_interval_frames < 1) tb->marker_interval_frames = 1;
+                tb->next_marker_frame = tb->marker_interval_frames;
+            }
+            const char *ev = getenv("ULLLAS_TEST_MARKER_EVENTS");
+            if (ev && *ev) tb->marker_events = fopen(ev, "w");
+        }
+    } else {
+        const char *wav_out = getenv("ULLLAS_TEST_WAV_OUT");
+        if (wav_out && *wav_out) {
+            if (wav_out_open(tb, wav_out) != 0) return -1;
+        }
+    }
+
+    tb->in_scratch  = (int32_t *)calloc((size_t)(num_in_ch ? num_in_ch : 1) * (size_t)buffer_size, sizeof(int32_t));
+    tb->out_scratch = (int32_t *)calloc((size_t)(num_out_ch ? num_out_ch : 1) * (size_t)buffer_size, sizeof(int32_t));
+    tb->in_planar   = (int32_t **)calloc((size_t)(num_in_ch ? num_in_ch : 1), sizeof(int32_t *));
+    tb->out_planar  = (int32_t **)calloc((size_t)(num_out_ch ? num_out_ch : 1), sizeof(int32_t *));
+    tb->interleaved = (int32_t *)calloc((size_t)(num_out_ch ? num_out_ch : 1) * (size_t)buffer_size,
+                                        sizeof(int32_t));
+    if (!tb->in_scratch || !tb->out_scratch || !tb->in_planar || !tb->out_planar || !tb->interleaved) {
+        fprintf(stderr, "test backend: allocation failed\n");
+        return -1;
+    }
+    for (int ch = 0; ch < num_in_ch; ch++) {
+        tb->in_planar[ch] = tb->in_scratch + (size_t)ch * (size_t)buffer_size;
+    }
+    for (int ch = 0; ch < num_out_ch; ch++) {
+        tb->out_planar[ch] = tb->out_scratch + (size_t)ch * (size_t)buffer_size;
+    }
+
+#ifdef _WIN32
+    timeBeginPeriod(1);
+#endif
+
+    ab->num_input_channels  = num_in_ch;
+    ab->num_output_channels = num_out_ch;
+    ab->buffer_size         = buffer_size;
+    ab->sample_rate         = sample_rate;
+
+    fprintf(stderr,
+            "TEST BACKEND: %s, %d ch @ %u Hz, buffer %d, duration %.1fs, clock %.0f ppm%s\n",
+            tb->is_sender ? "sender" : "receiver", tb->channels, sample_rate, buffer_size, tb->duration,
+            (tb->clock_scale - 1.0) * 1e6,
+            tb->is_sender ? (tb->have_wav ? ", WAV input" : ", generated tones")
+                          : (tb->out_file ? ", WAV output" : ", no WAV output"));
+    return 0;
+}
+
+static int test_start(AudioBackend *ab) {
+    TestBackend *tb = (TestBackend *)ab;
+    if (tb->running) return 0;
+    g_test_done   = 0;
+    tb->running   = 1;
+    tb->finished  = 0;
+    tb->callbacks = 0;
+#ifdef _WIN32
+    tb->thread = CreateThread(NULL, 0, backend_thread_entry, tb, 0, NULL);
+    if (!tb->thread) {
+        tb->running = 0;
+        return -1;
+    }
+    tb->thread_valid = 1;
+    SetThreadPriority(tb->thread, THREAD_PRIORITY_TIME_CRITICAL);
+#else
+    if (pthread_create(&tb->thread, NULL, backend_thread_entry, tb) != 0) {
+        tb->running = 0;
+        return -1;
+    }
+    tb->thread_valid = 1;
+#endif
+    return 0;
+}
+
+static int test_stop(AudioBackend *ab) {
+    TestBackend *tb = (TestBackend *)ab;
+    tb->running     = 0;
+#ifdef _WIN32
+    if (tb->thread_valid && tb->thread) {
+        WaitForSingleObject(tb->thread, 5000);
+        CloseHandle(tb->thread);
+        tb->thread       = NULL;
+        tb->thread_valid = 0;
+    }
+#else
+    if (tb->thread_valid) {
+        pthread_join(tb->thread, NULL);
+        tb->thread_valid = 0;
+    }
+#endif
+    return 0;
+}
+
+static void test_write_audio_stats(TestBackend *tb) {
+    const char *path = getenv("ULLLAS_TEST_AUDIO_STATS");
+    if (!path || !*path) return;
+    double wall = tb->wall_end > tb->wall_start ? tb->wall_end - tb->wall_start : 0.0;
+    double frames = tb->is_sender ? (double)tb->in_pos : (double)tb->out_frames;
+    double rate = wall > 1e-9 ? frames / wall : 0.0;
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f,
+            "{\"role\":\"%s\",\"clock_ppm\":%.6f,\"clock_scale\":%.9f,"
+            "\"clock_ramp_ppm_per_s\":%.6f,\"callbacks\":%llu,\"wall_s\":%.6f,"
+            "\"frames\":%.0f,\"effective_rate\":%.6f,\"late_callbacks\":%llu,"
+            "\"input_underruns\":%llu,\"jitter_events\":%llu}\n",
+            tb->is_sender ? "sender" : "receiver", tb->clock_ppm, tb->clock_scale,
+            tb->clock_ramp_ppm_per_s, (unsigned long long)tb->callbacks, wall, frames,
+            rate, (unsigned long long)tb->late_callbacks,
+            (unsigned long long)tb->input_underruns, (unsigned long long)tb->jitter_events);
+    fclose(f);
+}
+
+static void test_destroy(AudioBackend *ab) {
+    TestBackend *tb = (TestBackend *)ab;
+    test_stop(ab);
+    test_write_audio_stats(tb);
+    if (tb->marker_events) {
+        fclose(tb->marker_events);
+        tb->marker_events = NULL;
+    }
+    wav_out_close(tb);
+    wav_free(&tb->wav);
+    free(tb->in_scratch);
+    free(tb->out_scratch);
+    free(tb->in_planar);
+    free(tb->out_planar);
+    free(tb->interleaved);
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
+    if (getenv("ULLLAS_TEST_VERBOSE")) {
+        fprintf(stderr,
+                "TEST BACKEND FINISH: callbacks=%llu late=%llu input_underruns=%llu jitter_events=%llu "
+                "out_frames=%llu\n",
+                (unsigned long long)tb->callbacks, (unsigned long long)tb->late_callbacks,
+                (unsigned long long)tb->input_underruns, (unsigned long long)tb->jitter_events,
+                (unsigned long long)tb->out_frames);
+    }
+}
+
+static int test_list_devices(AudioBackend *ab) {
+    (void)ab;
+    printf("null test backend (headless; WAV input/output via ULLLAS_TEST_WAV_*)\n");
+    return 0;
+}
+
+static const AudioBackendVtable test_vtable = {
+    test_init,
+    test_start,
+    test_stop,
+    test_destroy,
+    test_list_devices,
+};
+
+AudioBackend *test_backend_create(void) {
+    TestBackend *tb = (TestBackend *)calloc(1, sizeof(TestBackend));
+    if (!tb) return NULL;
+    tb->ab.vtable = &test_vtable;
+    return &tb->ab;
+}

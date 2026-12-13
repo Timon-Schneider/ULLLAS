@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(SOURCES
+set(CORE_SOURCES
     src/main.c
     src/config.c
     src/ringbuffer.c
@@ -19,6 +19,8 @@ set(SOURCES
     src/rt_thread.c
     src/drift_src.c
 )
+
+set(SOURCES ${CORE_SOURCES})
 
 set(HEADERS
     src/audio.h
@@ -34,19 +36,21 @@ set(HEADERS
     src/drift_src.h
 )
 
+set(ULLLAS_BACKEND_DEFS)
+
 if(WIN32)
     if(EXISTS "${CMAKE_SOURCE_DIR}/asio/asio.h")
         list(APPEND SOURCES src/asio_backend.cpp asio/asio.cpp asio/asiodrivers.cpp asio/asiolist.cpp)
-        add_compile_definitions(HAS_ASIO)
+        list(APPEND ULLLAS_BACKEND_DEFS HAS_ASIO)
         message(STATUS "ASIO SDK found, building with ASIO support")
     else()
         message(WARNING "ASIO SDK not found in asio/ directory. Place asio.h, asiodrivers.h, asiodrivers.cpp, asiosys.h, asio.cpp there for Windows ASIO support.")
-        add_compile_definitions(NO_ASIO)
+        list(APPEND ULLLAS_BACKEND_DEFS NO_ASIO)
     endif()
 elseif(APPLE)
     list(APPEND SOURCES src/coreaudio_backend.cpp)
     list(APPEND HEADERS src/coreaudio_backend.h)
-    add_compile_definitions(HAS_COREAUDIO)
+    list(APPEND ULLLAS_BACKEND_DEFS HAS_COREAUDIO)
     message(STATUS "CoreAudio support enabled (macOS)")
 
     find_package(PkgConfig)
@@ -55,10 +59,10 @@ elseif(APPLE)
     endif()
     if(JACK_FOUND)
         list(APPEND SOURCES src/jack_backend.cpp)
-        add_compile_definitions(HAS_JACK)
+        list(APPEND ULLLAS_BACKEND_DEFS HAS_JACK)
         message(STATUS "JACK found, building with JACK support")
     else()
-        add_compile_definitions(NO_JACK)
+        list(APPEND ULLLAS_BACKEND_DEFS NO_JACK)
     endif()
 else()
     find_package(PkgConfig)
@@ -67,11 +71,11 @@ else()
     endif()
     if(JACK_FOUND)
         list(APPEND SOURCES src/jack_backend.cpp)
-        add_compile_definitions(HAS_JACK)
+        list(APPEND ULLLAS_BACKEND_DEFS HAS_JACK)
         message(STATUS "JACK found, building with JACK support")
     else()
         message(WARNING "JACK development headers not found. Install libjack-dev or jack2-devel for Linux JACK support.")
-        add_compile_definitions(NO_JACK)
+        list(APPEND ULLLAS_BACKEND_DEFS NO_JACK)
     endif()
 endif()
 
@@ -80,6 +84,7 @@ find_package(Threads)
 add_executable(ulllas MACOSX_BUNDLE ${SOURCES} ${HEADERS})
 
 target_include_directories(ulllas PRIVATE src)
+target_compile_definitions(ulllas PRIVATE ${ULLLAS_BACKEND_DEFS})
 
 if(APPLE)
     set_target_properties(ulllas PROPERTIES
@@ -128,8 +133,77 @@ if(MSVC)
     target_compile_options(ulllas PRIVATE /W4 /O2)
 else()
     target_compile_options(ulllas PRIVATE -Wall -Wextra -O3)
-    if(WIN32)
+    if(WIN32 AND NOT MSVC)
         target_link_options(ulllas PRIVATE -static)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Test harness
+#
+# The test binary links the real main.c/network/DSP code but replaces the OS
+# audio backend with a deterministic, file-based "null" backend.  This lets the
+# full sender -> network -> receiver pipeline run on headless CI machines and
+# inside network emulators without ASIO/CoreAudio/JACK hardware.
+# ---------------------------------------------------------------------------
+option(ULLLAS_BUILD_TESTS "Build headless test binaries" OFF)
+option(ULLLAS_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
+
+if(ULLLAS_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(ulllas_test ${CORE_SOURCES} tests/test_backend.c)
+    target_include_directories(ulllas_test PRIVATE src tests)
+    target_compile_definitions(ulllas_test PRIVATE ULLLAS_TEST_BACKEND)
+    target_link_libraries(ulllas_test PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(ulllas_test PRIVATE ws2_32 winmm ole32)
+        if(NOT MSVC)
+            target_link_options(ulllas_test PRIVATE -static)
+        endif()
+    else()
+        target_link_libraries(ulllas_test PRIVATE m)
+        if(NOT APPLE)
+            target_compile_definitions(ulllas_test PRIVATE _GNU_SOURCE)
+        endif()
+    endif()
+    if(NOT MSVC)
+        target_compile_options(ulllas_test PRIVATE -Wall -Wextra)
+    endif()
+
+    add_executable(ulllas_unit
+        tests/unit_tests.c
+        src/ringbuffer.c
+        src/pcm_proto.c
+        src/fec.c
+        src/plc.c
+        src/drift_src.c
+    )
+    target_include_directories(ulllas_unit PRIVATE src tests)
+    if(NOT MSVC)
+        target_link_libraries(ulllas_unit PRIVATE m)
+        target_compile_options(ulllas_unit PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME ulllas_unit COMMAND ulllas_unit)
+
+    if(ULLLAS_BUILD_FUZZERS)
+        if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+            message(FATAL_ERROR "ULLLAS_BUILD_FUZZERS requires Clang (found ${CMAKE_C_COMPILER_ID})")
+        endif()
+        add_executable(ulllas_fuzz_protocol
+            tests/fuzz/fuzz_protocol.c
+            src/pcm_proto.c
+            src/fec.c
+            src/plc.c
+            src/drift_src.c
+        )
+        target_include_directories(ulllas_fuzz_protocol PRIVATE src)
+        target_compile_options(ulllas_fuzz_protocol PRIVATE
+            -g -O1 -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(ulllas_fuzz_protocol PRIVATE
+            -fsanitize=fuzzer,address,undefined)
+        target_link_libraries(ulllas_fuzz_protocol PRIVATE m)
     endif()
 endif()
 

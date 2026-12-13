@@ -1,0 +1,127 @@
+name: Tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up MSYS2 UCRT64 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-make
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config libjack-jackd2-dev
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip numpy scipy matplotlib
+
+      - name: Configure + build (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          cmake -G "MinGW Makefiles" -S . -B build -DULLLAS_BUILD_TESTS=ON
+          cmake --build build --parallel
+
+      - name: Configure + build (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cmake -S . -B build -DULLLAS_BUILD_TESTS=ON
+          cmake --build build --parallel
+
+      - name: Unit tests (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Unit tests (Unix)
+        if: runner.os != 'Windows'
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Headless end-to-end suite
+        run: python tests/tools/run_suite.py --quick --out tests/out/ci
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-${{ runner.os }}
+          path: tests/out/ci
+          if-no-files-found: ignore
+
+  fuzz:
+    name: ASAN fuzz (${{ matrix.compiler }})
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake build-essential pkg-config libjack-jackd2-dev
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip numpy scipy matplotlib
+
+      - name: Build libFuzzer target
+        run: |
+          cmake -S . -B build-fuzz -DULLLAS_BUILD_TESTS=ON \
+            -DULLLAS_BUILD_FUZZERS=ON -DCMAKE_C_COMPILER=clang
+          cmake --build build-fuzz --target ulllas_fuzz_protocol --parallel
+
+      - name: Run libFuzzer (60 s)
+        run: ./build-fuzz/ulllas_fuzz_protocol -max_total_time=60 -rss_limit_mb=2048
+
+      - name: Build ASAN/UBSAN receiver
+        run: |
+          cmake -S . -B build-asan -DULLLAS_BUILD_TESTS=ON \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-asan --target ulllas_test --parallel
+
+      - name: Black-box UDP fuzz under ASAN
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: python tests/tools/fuzz_udp.py --binary build-asan/ulllas_test --seconds 10 --out tests/out/fuzz-asan
+
+      - name: Upload fuzz logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-logs
+          path: tests/out/fuzz-asan
+          if-no-files-found: ignore

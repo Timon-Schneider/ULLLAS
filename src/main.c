@@ -45,6 +45,79 @@ static int g_running_load(void) {
 #include <time.h>
 #include <math.h>
 
+static double mono_seconds(void) {
+#ifdef _WIN32
+    LARGE_INTEGER freq;
+    LARGE_INTEGER c;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)freq.QuadPart;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
+/* Least-squares rate estimator used for clock-drift feed-forward.  Fitting
+ * many packet timestamps (rather than comparing two endpoints) averages out
+ * network/scheduler jitter enough to resolve tens of ppm. */
+#define RATE_WINDOW 512
+typedef struct {
+    double t[RATE_WINDOW];
+    double f[RATE_WINDOW];
+    int    count;
+    int    idx;
+    int    since_calc;
+    double last_f;
+    double rate;
+    int    valid;
+} RateEstimator;
+
+static void rate_reset(RateEstimator *e) {
+    memset(e, 0, sizeof(*e));
+    e->rate = 1.0;
+}
+
+static void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal_rate) {
+    double f = (double)frames;
+    if (e->count > 0 && f < e->last_f) rate_reset(e);
+    if (e->count > 0 && f == e->last_f) return;
+    e->t[e->idx] = t;
+    e->f[e->idx] = f;
+    e->idx       = (e->idx + 1) % RATE_WINDOW;
+    if (e->count < RATE_WINDOW) e->count++;
+    e->last_f = f;
+    e->since_calc++;
+
+    if (e->count >= 256 && e->since_calc >= 32) {
+        e->since_calc = 0;
+        int    n    = e->count;
+        double st   = 0.0, sf = 0.0;
+        for (int i = 0; i < n; i++) {
+            int k = (e->idx - n + i + RATE_WINDOW) % RATE_WINDOW;
+            st += e->t[k];
+            sf += e->f[k];
+        }
+        double mt = st / (double)n;
+        double mf = sf / (double)n;
+        double cov = 0.0, var = 0.0;
+        for (int i = 0; i < n; i++) {
+            int    k = (e->idx - n + i + RATE_WINDOW) % RATE_WINDOW;
+            double dt = e->t[k] - mt;
+            cov += dt * (e->f[k] - mf);
+            var += dt * dt;
+        }
+        if (var > 1e-9 && nominal_rate > 0.0) {
+            double r = (cov / var) / nominal_rate;
+            if (r > 0.9 && r < 1.1) {
+                e->rate  = r;
+                e->valid = 1;
+            }
+        }
+    }
+}
+
 /*
  * v2 architecture:
  *   - Sender: the audio callback packs and sends UDP packets directly.
@@ -60,7 +133,10 @@ static int g_running_load(void) {
 
 #define RX_RB_FRAMES 16384
 #define STATUS_INTERVAL_S 2
-#define DRIFT_FIFO_TARGET 64
+/* A hostile or very stale seq jump must not make the receive loop spend
+ * minutes writing concealment frames into a 16k-frame ring.  If the gap is
+ * larger than this, treat it as a stream discontinuity and re-prime. */
+#define RX_MAX_GAP_FILL_PACKETS 4096u
 
 #ifdef HAS_ASIO
 extern AudioBackend *asio_backend_create(void);
@@ -70,6 +146,41 @@ extern AudioBackend *coreaudio_backend_create(void);
 #endif
 #ifdef HAS_JACK
 extern AudioBackend *jack_backend_create(void);
+#endif
+#ifdef ULLLAS_TEST_BACKEND
+extern AudioBackend *test_backend_create(void);
+extern int           test_backend_should_stop(void);
+extern double        test_backend_now_seconds(void);
+#endif
+
+static int app_should_run(void) {
+#ifdef ULLLAS_TEST_BACKEND
+    if (test_backend_should_stop()) return 0;
+#endif
+    return g_running_load();
+}
+
+#ifdef ULLLAS_TEST_BACKEND
+static void test_stats_write(const char *path, const char *json) {
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "test stats: cannot write '%s'\n", path);
+        return;
+    }
+    fputs(json, f);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static void test_stats_append(const char *path, const char *json) {
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fputs(json, f);
+    fputc('\n', f);
+    fclose(f);
+}
 #endif
 
 /* ----------------------------------------------------------------------
@@ -152,9 +263,11 @@ typedef struct {
     /* Drift compensation via sample-rate conversion. */
     DriftSrc        src;
     volatile double src_ratio;
-    size_t          src_last_consumed;
+    size_t          src_target_frames;
+    RateEstimator   tx_rate;
+    RateEstimator   rx_rate;
+    uint64_t        audio_frames;
     double          buf_smooth;
-    double          buf_integral;
     int32_t        *src_buf;
     size_t          src_buf_frames;
 
@@ -170,6 +283,8 @@ typedef struct {
     uint64_t total_dups;
     uint64_t total_reorders;
     uint64_t total_recovered;
+    uint64_t fec_data_rx;
+    uint64_t fec_parity_rx;
     int      underruns;
     uint64_t src_starved;
     int32_t  peak_level;
@@ -177,6 +292,12 @@ typedef struct {
     double buf_display;
     size_t buf_min;
     size_t buf_max;
+
+    /* Test-only high-rate buffer/pitch telemetry. */
+    FILE    *telemetry;
+    double   telemetry_start;
+    uint64_t telemetry_frames;
+    uint64_t telemetry_lines;
 } ReceiverState;
 
 static int32_t compute_peak_interleaved(const int32_t *interleaved, int channels, int frames) {
@@ -195,6 +316,28 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
     (void)inputs;
 
     size_t avail = rb_available_read_frames(&st->rb);
+
+    st->audio_frames += (uint64_t)nframes;
+    if (st->drift_comp_enabled)
+        rate_add(&st->rx_rate, st->audio_frames, mono_seconds(), (double)st->sample_rate);
+
+#ifdef ULLLAS_TEST_BACKEND
+    if (st->telemetry) {
+        double now = test_backend_now_seconds();
+        size_t fifo = st->drift_comp_enabled ? drift_src_avail(&st->src) : 0;
+        fprintf(st->telemetry,
+                "{\"t\":%.6f,\"abs\":%.6f,\"frame\":%llu,\"nframes\":%d,\"avail\":%zu,\"fifo\":%zu,"
+                "\"total\":%zu,\"target\":%d,\"started\":%d,\"drift\":%d,\"ratio\":%.9f,"
+                "\"tx_rate\":%.9f,\"rx_rate\":%.9f,\"underruns\":%d,\"src_starved\":%llu}\n",
+                now - st->telemetry_start, now, (unsigned long long)st->telemetry_frames, nframes,
+                avail, fifo, avail + fifo, st->jitter_target_frames, st->started,
+                st->drift_comp_enabled, st->src_ratio, st->tx_rate.rate, st->rx_rate.rate,
+                st->underruns, (unsigned long long)st->src_starved);
+        st->telemetry_lines++;
+        if ((st->telemetry_lines & 31u) == 0) fflush(st->telemetry);
+    }
+    st->telemetry_frames += (uint64_t)nframes;
+#endif
 
     /* Track min/max from the audio callback's perspective — this is the
      * honest buffer fill that the callback actually sees before consuming. */
@@ -216,54 +359,52 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
         if (st->src_reset_pending) {
             drift_src_reset(&st->src);
             st->src_ratio         = 1.0;
-            st->src_last_consumed = (size_t)st->buffer_size;
             st->buf_smooth        = (double)st->jitter_target_frames;
-            st->buf_integral      = 0.0;
             st->src_reset_pending = 0;
         }
 
         {
             size_t target = (size_t)st->jitter_target_frames;
-            st->buf_smooth = st->buf_smooth * 0.9 + (double)avail * 0.1;
+            /* The SRC FIFO is part of the total buffered audio.  Looking at
+             * the ring alone makes the controller think the buffer is always
+             * empty, so it keeps raising the ratio and bends the pitch. */
+            double buffered = (double)avail + (double)drift_src_avail(&st->src);
+            /* Long averaging (~1.3 s) and a low-gain P-only controller.
+             * The instantaneous buffer sawtooths by one packet as packets
+             * arrive.  Reacting to that at audio rate bends the pitch; a
+             * slow proportional term settles at a small constant buffer
+             * offset and needs no integral windup. */
+            st->buf_smooth = st->buf_smooth * 0.998 + buffered * 0.002;
             double norm_err = (st->buf_smooth - (double)target)
                             / (double)st->buffer_size;
 
-            double rt = 1.0 - norm_err * 0.005;
-
-            if (fabs(norm_err) < 0.4) {
-                st->buf_integral += norm_err * 0.00005;
-                if (st->buf_integral >  0.004) st->buf_integral =  0.004;
-                if (st->buf_integral < -0.004) st->buf_integral = -0.004;
-                rt -= st->buf_integral;
-            } else {
-                st->buf_integral *= 0.997;
+            /* Feed-forward the measured sender/receiver clock ratio.  The
+             * timestamp regression removes the steady-state pitch offset;
+             * the buffer term only has to correct residual estimation error.
+             * This lets the PLL settle without integrator windup. */
+            double feed = 1.0;
+            if (st->tx_rate.valid && st->rx_rate.valid) {
+                feed = st->rx_rate.rate / st->tx_rate.rate;
+                if (feed > 1.002) feed = 1.002;
+                if (feed < 0.998) feed = 0.998;
             }
+            double rt = feed - norm_err * 0.0005;
 
             if (rt > 1.002) rt = 1.002;
             if (rt < 0.998) rt = 0.998;
-            st->src_ratio = st->src_ratio * 0.9 + rt * 0.1;
+            st->src_ratio = st->src_ratio * 0.999 + rt * 0.001;
             drift_src_set_ratio(&st->src, st->src_ratio);
         }
 
-        /* Use the SRC's actual last consumption as the read predictor.
-         * This synchronises the ring‑buffer drain with the SRC's own
-         * fractional accumulator so the SRC FIFO never starves. */
-        size_t base = st->src_last_consumed;
-        if (base > (size_t)nframes + 1) base = (size_t)nframes + 1;
-        if (base < (size_t)nframes - 1) base = (size_t)nframes - 1;
-
-        /* Emergency: if the ring buffer is critically low, read one
-         * fewer frame than we produce so the buffer recovers. Keep the
-         * controller's ratio — freezing it to 1.0 defeats recovery. */
-        if (avail < (size_t)nframes + (size_t)DRIFT_SRC_TAPS) {
-            base = (size_t)nframes - 1;
-        }
+        /* Read one output block.  The extra FIFO target frames top the SRC
+         * history up to taps+2; this needs no additional playback latency. */
+        size_t base = (size_t)nframes;
 
         size_t fifo_avail  = drift_src_avail(&st->src);
         size_t needed      = base;
 
-        if (fifo_avail < (size_t)DRIFT_FIFO_TARGET)
-            needed += (size_t)DRIFT_FIFO_TARGET - fifo_avail;
+        if (fifo_avail < st->src_target_frames)
+            needed += st->src_target_frames - fifo_avail;
 
         if (needed > st->src_buf_frames)
             needed = st->src_buf_frames;
@@ -287,8 +428,7 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
         }
 
         size_t produced = 0;
-        size_t consumed = drift_src_process(&st->src, outputs, (size_t)nframes, &produced);
-        st->src_last_consumed = consumed;
+        drift_src_process(&st->src, outputs, (size_t)nframes, &produced);
         if (produced < (size_t)nframes) st->src_starved++;
         return 0;
     }
@@ -320,15 +460,18 @@ static void rx_emit_packet(uint32_t seq, uint16_t num_samples, const uint8_t *pa
     st->total_packets_rx++;
     if (recovered) st->total_recovered++;
 
-    /* Sender restart: a large backwards seq jump means the sender's
-     * sequence counter was reset. Wipe our seq tracking. */
-    if (st->have_last_seq) {
-        uint32_t diff = seq - st->last_emitted_seq;
-        if (diff > 0x80000000u) {
-            /* Backwards jump beyond half the seq space - treat as
-             * restart. */
+    /* Sender restart: the sender's sequence counter resets to 0, which
+     * looks like a huge backwards jump.  A normal network reorder is only a
+     * few packets backwards and must NOT reset the stream (doing so used to
+     * destroy the ring buffer on every reordered WiFi packet). */
+    if (st->have_last_seq && seq < st->last_emitted_seq) {
+        uint32_t back = st->last_emitted_seq - seq;
+        int restart = (back > 4096u) ||
+                      (st->last_emitted_seq > 1024u && seq < 64u);
+        if (restart) {
             st->have_last_seq    = 0;
             st->last_emitted_seq = 0;
+            rate_reset(&st->tx_rate);
             rb_reset(&st->rb);
             st->started = 0;
             /* The drift SRC cursor must be re-primed too, otherwise it
@@ -349,16 +492,36 @@ static void rx_emit_packet(uint32_t seq, uint16_t num_samples, const uint8_t *pa
         return;
     }
 
-    /* Fill PLC frames for any gap before this packet. */
-    if (st->have_last_seq && seq > st->last_emitted_seq + 1) {
+    /* Fill PLC frames for any gap before this packet.  The FEC path already
+     * emits an explicit NULL callback for every unrecoverable data slot, and
+     * its sequence numbers skip parity packets, so a seq gap there is not a
+     * data loss.  Filling it would insert a bogus PLC block after every FEC
+     * group and permanently misalign the stream. */
+    if (!st->fec_enabled && st->have_last_seq && seq > st->last_emitted_seq + 1) {
         uint32_t missing  = seq - st->last_emitted_seq - 1;
         uint16_t fill_len = num_samples;
         if (fill_len == 0) fill_len = (uint16_t)st->buffer_size;
         if (fill_len > st->unpack_scratch_frames) fill_len = (uint16_t)st->unpack_scratch_frames;
         st->total_packets_lost += missing;
-        for (uint32_t g = 0; g < missing; g++) {
-            plc_conceal(&st->plc, (size_t)fill_len, st->unpack_scratch);
-            rb_write_interleaved(&st->rb, st->unpack_scratch, (size_t)fill_len);
+        /* The ring can only hold a fraction of a second.  Filling a longer
+         * outage would silently queue stale concealment and delay the live
+         * stream by up to a ring length after recovery.  For gaps that large,
+         * clear the ring and re-prime on the next real packet. */
+        uint32_t max_fill = (uint32_t)(RX_RB_FRAMES / (fill_len ? fill_len : 1));
+        if (max_fill > RX_MAX_GAP_FILL_PACKETS) max_fill = RX_MAX_GAP_FILL_PACKETS;
+        if (missing > max_fill) {
+            /* Huge gap (long outage or malformed seq).  Re-prime instead of
+             * burning CPU on hours of silence. */
+            rb_reset(&st->rb);
+            st->started           = 0;
+            st->have_last_seq     = 0;
+            st->src_reset_pending = st->drift_comp_enabled;
+        } else {
+            for (uint32_t g = 0; g < missing; g++) {
+                plc_conceal(&st->plc, (size_t)fill_len, st->unpack_scratch);
+                rb_write_interleaved(&st->rb, st->unpack_scratch, (size_t)fill_len);
+                st->total_frames_rx += (uint64_t)fill_len;
+            }
         }
     }
 
@@ -369,6 +532,7 @@ static void rx_emit_packet(uint32_t seq, uint16_t num_samples, const uint8_t *pa
         if (fill_len > st->unpack_scratch_frames) fill_len = (uint16_t)st->unpack_scratch_frames;
         plc_conceal(&st->plc, (size_t)fill_len, st->unpack_scratch);
         rb_write_interleaved(&st->rb, st->unpack_scratch, (size_t)fill_len);
+        st->total_frames_rx += (uint64_t)fill_len;
         st->total_packets_lost++;
         st->last_emitted_seq = seq;
         st->have_last_seq    = 1;
@@ -392,6 +556,7 @@ static void rx_emit_packet(uint32_t seq, uint16_t num_samples, const uint8_t *pa
     plc_observe_packet(&st->plc, st->unpack_scratch, (int)n);
 
     rb_write_interleaved(&st->rb, st->unpack_scratch, n);
+    st->total_frames_rx += (uint64_t)n;
 
     if (st->cfg->verbose) {
         int32_t p = compute_peak_interleaved(st->unpack_scratch, st->channels, (int)n);
@@ -407,6 +572,9 @@ static void rx_emit_packet(uint32_t seq, uint16_t num_samples, const uint8_t *pa
  * ---------------------------------------------------------------------- */
 
 static AudioBackend *create_audio_backend(const Config *cfg) {
+#ifdef ULLLAS_TEST_BACKEND
+    if (strcmp(cfg->backend, "null") == 0) return test_backend_create();
+#endif
 #ifdef HAS_ASIO
     if (strcmp(cfg->backend, "asio") == 0) return asio_backend_create();
 #endif
@@ -482,7 +650,9 @@ static int run_sender(Config *cfg) {
      * the hot path. */
     uint64_t last_status_frames = 0;
     time_t   last_status_time   = time(NULL);
-    while (g_running_load()) {
+    time_t   suite_start_time   = last_status_time;
+    (void)suite_start_time;
+    while (app_should_run()) {
         sleep_ms(200);
         time_t now = time(NULL);
         if (now - last_status_time < STATUS_INTERVAL_S) continue;
@@ -500,7 +670,39 @@ static int run_sender(Config *cfg) {
             fprintf(stderr, "\rTX: %llu frames, %llu sends with errors, FEC parity %llu          \n",
                     (unsigned long long)frames, (unsigned long long)errs, (unsigned long long)parity_count);
         }
+#ifdef ULLLAS_TEST_BACKEND
+        {
+            const char *jsonl = getenv("ULLLAS_TEST_STATS_JSONL");
+            if (jsonl && *jsonl) {
+                char line[512];
+                snprintf(line, sizeof(line),
+                         "{\"role\":\"sender\",\"t\":%.3f,\"frames_tx\":%llu,\"packets_tx\":%llu,"
+                         "\"send_errors\":%llu,\"fec_parity_tx\":%llu}",
+                         difftime(now, suite_start_time), (unsigned long long)frames,
+                         (unsigned long long)st.tx.total_packets_tx, (unsigned long long)errs,
+                         (unsigned long long)parity_count);
+                test_stats_append(jsonl, line);
+            }
+        }
+#endif
     }
+
+#ifdef ULLLAS_TEST_BACKEND
+    {
+        const char *stats_path = getenv("ULLLAS_TEST_STATS");
+        if (stats_path && *stats_path) {
+            char json[512];
+            snprintf(json, sizeof(json),
+                     "{\"role\":\"sender\",\"channels\":%d,\"sample_rate\":%d,\"bit_depth\":%u,\"buffer\":%d,"
+                     "\"fec\":%d,\"frames_tx\":%llu,\"packets_tx\":%llu,\"send_errors\":%llu,"
+                     "\"fec_parity_tx\":%llu}",
+                     st.channels, st.sample_rate, cfg->bit_depth, st.buffer_size, fec,
+                     (unsigned long long)st.tx.total_frames_tx, (unsigned long long)st.tx.total_packets_tx,
+                     (unsigned long long)st.tx.total_send_errors, (unsigned long long)st.tx.total_fec_parity_tx);
+            test_stats_write(stats_path, json);
+        }
+    }
+#endif
 
     fprintf(stderr, "\nShutting down sender...\n");
     st.audio->vtable->stop(st.audio);
@@ -554,7 +756,23 @@ static int run_receiver(Config *cfg) {
         fprintf(stderr, "Warning: requested sample rate %u, driver uses %d\n", cfg->sample_rate, st.sample_rate);
     }
 
-    st.jitter_target_frames = (int)cfg->jitter_packets * st.buffer_size;
+    /* FEC releases a whole group at once and hides N+1 packets of delay.
+     * The ring must be primed for at least one full group or the audio
+     * callback underruns every time a group boundary lands unfavourably. */
+    {
+        unsigned int effective_jitter = cfg->jitter_packets;
+        if (cfg->fec_group_size > 0 && effective_jitter < cfg->fec_group_size + 1) {
+            effective_jitter = cfg->fec_group_size + 1;
+        }
+        st.jitter_target_frames = (int)effective_jitter * st.buffer_size;
+        /* The SRC filter needs taps worth of history; this is 8 frames at
+         * 48 kHz (~0.17 ms), not a whole extra packet. */
+        if (cfg->drift_comp) st.jitter_target_frames += DRIFT_SRC_TAPS;
+    }
+    /* The SRC only needs its filter history, not a whole extra audio block:
+     * each callback reads the block it is about to produce.  Keep the FIFO
+     * at taps+2 frames so no extra playback latency is introduced. */
+    st.src_target_frames = (size_t)DRIFT_SRC_TAPS + 2u;
 
     if (cfg->jitter_packets < 2) {
         fprintf(stderr,
@@ -593,14 +811,16 @@ static int run_receiver(Config *cfg) {
     }
 
     plc_init(&st.plc, st.channels, (unsigned)st.sample_rate, cfg->plc ? 1 : 0);
+    rate_reset(&st.tx_rate);
+    rate_reset(&st.rx_rate);
 
     if (st.drift_comp_enabled) {
         drift_src_init(&st.src, st.channels);
         st.src_ratio          = 1.0;
-        st.src_last_consumed  = (size_t)st.buffer_size;
         st.buf_smooth         = (double)st.jitter_target_frames;
-        st.buf_integral       = 0.0;
-        st.src_buf_frames     = 1024;
+        st.src_buf_frames = 1024;
+        if (st.src_target_frames + 256 > st.src_buf_frames)
+            st.src_buf_frames = st.src_target_frames + 256;
         st.src_buf = (int32_t *)calloc(st.src_buf_frames * (size_t)st.channels, sizeof(int32_t));
         if (!st.src_buf) {
             fprintf(stderr, "Failed to allocate drift SRC buffer\n");
@@ -640,6 +860,16 @@ static int run_receiver(Config *cfg) {
 
     rt_lock_memory();
 
+#ifdef ULLLAS_TEST_BACKEND
+    {
+        const char *tp = getenv("ULLLAS_TEST_TELEMETRY");
+        if (tp && *tp) {
+            st.telemetry = fopen(tp, "w");
+            st.telemetry_start = test_backend_now_seconds();
+        }
+    }
+#endif
+
     if (st.audio->vtable->start(st.audio) != 0) {
         fprintf(stderr, "Failed to start audio\n");
         free(st.unpack_scratch);
@@ -669,8 +899,10 @@ static int run_receiver(Config *cfg) {
     rt_raise_thread_priority();
 
     time_t last_status          = time(NULL);
+    time_t suite_start_time     = last_status;
+    (void)suite_start_time;
     st.buf_min = (size_t)-1;
-    while (g_running_load()) {
+    while (app_should_run()) {
         PcmHeader      hdr;
         const uint8_t *payload     = NULL;
         size_t         payload_len = 0;
@@ -679,9 +911,16 @@ static int run_receiver(Config *cfg) {
             break;
         }
         if (r > 0) {
+            if (st.drift_comp_enabled)
+                rate_add(&st.tx_rate, hdr.timestamp, mono_seconds(), (double)st.sample_rate);
             if (st.fec_enabled) {
+                if (hdr.flags & PCM_FLAG_PARITY) {
+                    st.fec_parity_rx++;
+                } else {
+                    st.fec_data_rx++;
+                }
                 fec_rx_process(&st.fec, hdr.seq, (hdr.flags & PCM_FLAG_PARITY) ? 1 : 0, hdr.num_samples, payload,
-                               rx_emit_packet, &st);
+                               payload_len, rx_emit_packet, &st);
             } else if ((hdr.flags & PCM_FLAG_PARITY) == 0) {
                 rx_emit_packet(hdr.seq, hdr.num_samples, payload, 0, &st);
             }
@@ -720,15 +959,66 @@ static int run_receiver(Config *cfg) {
                         (unsigned long long)recovered, st.underruns, (unsigned long long)st.src_starved, buf_disp,
                         buf_lo, buf_hi);
             }
+#ifdef ULLLAS_TEST_BACKEND
+            {
+                const char *jsonl = getenv("ULLLAS_TEST_STATS_JSONL");
+                if (jsonl && *jsonl) {
+                    char line[640];
+                    snprintf(line, sizeof(line),
+                             "{\"role\":\"receiver\",\"t\":%.3f,\"packets_rx\":%llu,\"lost\":%llu,"
+                             "\"recovered\":%llu,\"dups\":%llu,\"reorders\":%llu,\"underruns\":%d,"
+                             "\"src_starved\":%llu,\"buf_disp\":%u,\"buf_min\":%u,\"buf_max\":%u}",
+                             difftime(now, suite_start_time), (unsigned long long)st.total_packets_rx,
+                             (unsigned long long)lost, (unsigned long long)recovered,
+                             (unsigned long long)st.total_dups, (unsigned long long)st.total_reorders,
+                             st.underruns, (unsigned long long)st.src_starved, buf_disp, buf_lo, buf_hi);
+                    test_stats_append(jsonl, line);
+                }
+            }
+#endif
         }
     }
 
     fprintf(stderr, "\nShutting down receiver...\n");
     if (st.fec_enabled) {
         fec_rx_flush(&st.fec, rx_emit_packet, &st);
+    }
+
+#ifdef ULLLAS_TEST_BACKEND
+    {
+        const char *stats_path = getenv("ULLLAS_TEST_STATS");
+        if (stats_path && *stats_path) {
+            char json[768];
+            unsigned long long buf_lo = st.buf_min == (size_t)-1 ? 0 : (unsigned long long)st.buf_min;
+            snprintf(json, sizeof(json),
+                     "{\"role\":\"receiver\",\"channels\":%d,\"sample_rate\":%d,\"bit_depth\":%d,\"buffer\":%d,"
+                     "\"jitter\":%u,\"plc\":%d,\"fec\":%u,\"drift_comp\":%d,\"packets_rx\":%llu,"
+                     "\"packets_lost\":%llu,\"dups\":%llu,\"reorders\":%llu,\"recovered\":%llu,"
+                     "\"underruns\":%d,\"src_starved\":%llu,\"frames_rx\":%llu,\"fec_data_rx\":%llu,"
+                     "\"fec_parity_rx\":%llu,\"buf_min\":%llu,\"buf_max\":%llu}",
+                     st.channels, st.sample_rate, st.bit_depth, st.buffer_size, cfg->jitter_packets,
+                     cfg->plc ? 1 : 0, cfg->fec_group_size, cfg->drift_comp ? 1 : 0,
+                     (unsigned long long)st.total_packets_rx, (unsigned long long)st.total_packets_lost,
+                     (unsigned long long)st.total_dups, (unsigned long long)st.total_reorders,
+                     (unsigned long long)st.total_recovered, st.underruns, (unsigned long long)st.src_starved,
+                     (unsigned long long)st.total_frames_rx, (unsigned long long)st.fec_data_rx,
+                     (unsigned long long)st.fec_parity_rx, buf_lo, (unsigned long long)st.buf_max);
+            test_stats_write(stats_path, json);
+        }
+    }
+#endif
+
+    if (st.fec_enabled) {
         fec_rx_destroy(&st.fec);
     }
     st.audio->vtable->stop(st.audio);
+#ifdef ULLLAS_TEST_BACKEND
+    if (st.telemetry) {
+        fflush(st.telemetry);
+        fclose(st.telemetry);
+        st.telemetry = NULL;
+    }
+#endif
     st.audio->vtable->destroy(st.audio);
     free(st.audio);
     udp_receiver_destroy(&st.rx);

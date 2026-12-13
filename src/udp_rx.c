@@ -172,9 +172,12 @@ int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_p
     if (recvd < 0) {
         int e = sockerr;
 #ifdef _WIN32
-        if (e == EWOULDBLOCK_ERR || e == WSAETIMEDOUT) return 0;
+        /* WSAEMSGSIZE: an oversized datagram was truncated into our buffer.
+         * WSAECONNRESET: ICMP port-unreachable from a previous datagram.
+         * Neither is fatal for a receiver; drop and keep listening. */
+        if (e == EWOULDBLOCK_ERR || e == WSAETIMEDOUT || e == WSAEMSGSIZE || e == WSAECONNRESET) return 0;
 #else
-        if (e == EWOULDBLOCK_ERR || e == EAGAIN) return 0;
+        if (e == EWOULDBLOCK_ERR || e == EAGAIN || e == EINTR) return 0;
 #endif
         return -1;
     }
@@ -191,6 +194,15 @@ int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_p
          * any large discrepancy through the loss counters instead. */
         return 0;
     }
+
+    /* Reject malformed/truncated packets before they reach the DSP path.
+     * Without this a forged header can announce a huge sample count and
+     * make the receiver process stale bytes from the socket buffer. */
+    if (hdr.bit_depth != 16 && hdr.bit_depth != 24 && hdr.bit_depth != 32) return 0;
+    if (hdr.num_samples == 0 || (int)hdr.num_samples > rx->max_samples_per_packet) return 0;
+
+    size_t expected = (size_t)hdr.num_samples * (size_t)hdr.channels * (size_t)pcm_bytes_per_sample(hdr.bit_depth);
+    if ((size_t)recvd - PCM_HEADER_SIZE < expected) return 0;
 
     *out_hdr         = hdr;
     *out_payload     = rx->packet_buf + PCM_HEADER_SIZE;

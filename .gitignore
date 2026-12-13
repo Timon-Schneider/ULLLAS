@@ -31,10 +31,18 @@ compile_commands.json
 *.swo
 *~
 
+# Python
+__pycache__/
+*.pyc
+
 # Profiling / test artifacts
 capture.csv
 gmon.out
 perf.data*
+tests/out/
+build-fuzz/
+build-asan/
+build-clean/
 
 # Archives
 *.zip
