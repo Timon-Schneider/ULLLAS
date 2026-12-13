@@ -127,6 +127,7 @@ ulllas recv --out-channels 0,1 --port 9000
 |---|---|---|---|
 | `--backend <name>` | both | auto | Audio backend: `coreaudio` (macOS), `asio` (Win), `jack` (Linux) |
 | `--device <name>` | both | auto | Audio device name substring match |
+| `--jack-name <name>` | both | `ulllas` | Stable JACK client name (aliases `--client-name`, `--name`). Use a unique name per instance so saved JACK routings survive restarts |
 | `--in-channels <a,b,…>` | send | `0,1` | ASIO/JACK/CoreAudio input channel indices to capture |
 | `--out-channels <a,b,…>` | recv | `0,1` | ASIO/JACK/CoreAudio output channel indices to play to |
 | `--sample-rate <hz>` | both | `48000` | Sample rate (8000–384000). Ignored on JACK — server sets rate |
@@ -153,7 +154,7 @@ ulllas recv --out-channels 0,1 --port 9000
 
 - **ASIO backend** (Windows) — bypasses the Windows audio stack entirely, ~1–3ms capture/playback latency
 - **CoreAudio backend** (macOS) — native AudioUnit HAL backend, full send/receive support
-- **JACK backend** (Linux) — connects to the JACK graph for pro-audio routing
+- **JACK backend** (Linux) - connects to the JACK graph for pro-audio routing; use `--jack-name` for stable, collision-free client names and saved patchbays
 - **Raw PCM over UDP multicast** — no codec latency, single packet reaches all receivers
 - **Configurable bit depth** — 16/24/32-bit, user-selectable per `--bit-depth`
 - **Channel routing** — map specific ASIO/JACK inputs/outputs to network streams
@@ -348,11 +349,17 @@ Start JACK (e.g., via `qjackctl`), then:
 
 ```bash
 # Sender: capture from system inputs
-./build/ulllas send --backend jack --in-channels 0,1 --target 239.77.77.77:9000
+./build/ulllas send --backend jack --jack-name ulllas-tx1 --in-channels 0,1 --target 239.77.77.77 --port 9000
 
 # Receiver: play to system outputs
-./build/ulllas recv --backend jack --out-channels 0,1 --port 9000
+./build/ulllas recv --backend jack --jack-name ulllas-rx1 --out-channels 0,1 --port 9000
 ```
+
+Use a distinct `--jack-name` for every running instance. ULLLAS opens the
+client with JACK's exact-name option, so JACK will not silently append `-01`
+when a name is reused; a duplicate name is reported as an error instead.
+The ports appear as `<jack-name>:input_0`, `<jack-name>:output_0`, etc., which
+keeps saved patchbay/routing configurations stable across restarts.
 
 You can also connect ports manually with `jack_connect` instead of auto-connect.
 

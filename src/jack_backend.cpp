@@ -3,9 +3,11 @@
 #ifdef HAS_JACK
 
 #include <jack/jack.h>
+#include <chrono>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <thread>
 #include <vector>
 
 /*
@@ -122,14 +124,39 @@ static int jack_init(AudioBackend *ab, const char *device_name,
     ctx->in_ptrs       = NULL;
     ctx->out_ptrs      = NULL;
 
-    const char *client_name = device_name && device_name[0] ? device_name : "ulllas";
+    const char *client_name = (ab->client_name && ab->client_name[0]) ? ab->client_name
+                              : (device_name && device_name[0])         ? device_name
+                                                                        : "ulllas";
     jack_status_t status;
-    ctx->client = jack_client_open(client_name, JackNullOption, &status, NULL);
+    /* Exact name: never let JACK silently append -01/-02.  A saved patchbay
+     * is keyed by client/port name, so a collision must be an explicit error
+     * with a clear hint instead of a silent rename.  Brief retries cover a
+     * previous instance that JACK has not reaped yet during a fast restart. */
+    ctx->client = NULL;
+    for (int attempt = 0; attempt < 20 && !ctx->client; attempt++) {
+        memset(&status, 0, sizeof(status));
+        ctx->client = jack_client_open(client_name, JackUseExactName, &status, NULL);
+        if (!ctx->client && (status & JackNameNotUnique)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        } else if (!ctx->client) {
+            break;
+        }
+    }
     if (!ctx->client) {
-        fprintf(stderr, "JACK: Failed to open client\n");
+        if (status & JackNameNotUnique) {
+            fprintf(stderr,
+                    "JACK: client name '%s' is already in use. "
+                    "Choose a unique stable name with --jack-name (for example "
+                    "--jack-name ulllas-rx1).\n",
+                    client_name);
+        } else {
+            fprintf(stderr, "JACK: Failed to open client '%s' (status 0x%x)\n", client_name,
+                    (unsigned)status);
+        }
         delete ctx; ab->ctx = NULL;
         return -1;
     }
+    fprintf(stderr, "JACK: client '%s' opened\n", jack_get_client_name(ctx->client));
 
     ctx->buffer_size = (int)jack_get_buffer_size(ctx->client);
 

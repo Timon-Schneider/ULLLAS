@@ -34,6 +34,7 @@ typedef struct {
 
 struct AudioBackend {
     const AudioBackendVtable *vtable;
+    const char *client_name; /* optional stable client name (JACK) */
     void *ctx;
     int num_input_channels;
     int num_output_channels;

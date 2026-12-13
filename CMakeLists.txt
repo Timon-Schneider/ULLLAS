@@ -173,6 +173,7 @@ if(ULLLAS_BUILD_TESTS)
 
     add_executable(ulllas_unit
         tests/unit_tests.c
+        src/config.c
         src/ringbuffer.c
         src/pcm_proto.c
         src/fec.c

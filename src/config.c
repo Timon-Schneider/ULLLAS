@@ -64,6 +64,8 @@ void config_print_usage(const char *prog) {
             "  --backend <name>       Audio backend: coreaudio (macOS), asio (Windows), jack (Linux)\n"
             "                          [default: auto (platform-dependent)]\n"
             "  --device <name>        Audio device name (list with --list-devices)\n"
+            "  --jack-name <name>     Stable JACK client name (aliases: --client-name, --name).\n"
+            "                          Use a unique name per instance so saved routings survive.\n"
             "  --in-channels <a,b,..>  Input channel indices to capture (sender)\n"
             "  --out-channels <a,b,..> Output channel indices to play to (receiver)\n"
             "  --sample-rate <hz>     Sample rate [default: 48000] (ignored on JACK)\n"
@@ -86,7 +88,7 @@ void config_print_usage(const char *prog) {
             "                          N in [2..16].\n"
             "  --drift-comp           Enable clock-drift compensation (receiver). Smoothly adjusts the\n"
             "                          sample rate to track the sender's clock over long sessions.\n"
-            "                          Adds ~1.4 ms latency. Uses a Lanczos SRC with a PI controller.\n"
+            "                          Uses a feed-forward clock-rate estimate and a small SRC history.\n"
             "  --list-devices         List available audio devices and exit\n"
             "  --verbose              Verbose output (peak levels in status)\n\n"
             "Multicast (default): one sender reaches all receivers on the LAN.\n"
@@ -131,6 +133,16 @@ int config_parse(Config *cfg, int argc, char **argv) {
             strncpy(cfg->backend, argv[++i], sizeof(cfg->backend) - 1);
         } else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             strncpy(cfg->device_name, argv[++i], sizeof(cfg->device_name) - 1);
+        } else if ((strcmp(argv[i], "--jack-name") == 0 ||
+                    strcmp(argv[i], "--client-name") == 0 ||
+                    strcmp(argv[i], "--name") == 0) && i + 1 < argc) {
+            const char *name = argv[++i];
+            if (strlen(name) >= sizeof(cfg->client_name)) {
+                fprintf(stderr, "Invalid --jack-name: name is too long (max %zu characters)\n",
+                        sizeof(cfg->client_name) - 1);
+                return -1;
+            }
+            snprintf(cfg->client_name, sizeof(cfg->client_name), "%s", name);
         } else if (strcmp(argv[i], "--in-channels") == 0 && i + 1 < argc) {
             cfg->in_channel_count = parse_channels(argv[++i], cfg->in_channel_map, MAX_CHANNELS);
             in_set                = 1;
@@ -184,6 +196,11 @@ int config_parse(Config *cfg, int argc, char **argv) {
             config_print_usage(argv[0]);
             return -1;
         }
+    }
+
+    if (cfg->client_name[0] && strchr(cfg->client_name, ':')) {
+        fprintf(stderr, "Invalid --jack-name: ':' is reserved in JACK port names\n");
+        return -1;
     }
 
     if (cfg->bit_depth != 16 && cfg->bit_depth != 24 && cfg->bit_depth != 32) {

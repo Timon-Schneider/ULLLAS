@@ -572,20 +572,25 @@ static void rx_emit_packet(uint32_t seq, uint16_t num_samples, const uint8_t *pa
  * ---------------------------------------------------------------------- */
 
 static AudioBackend *create_audio_backend(const Config *cfg) {
+    AudioBackend *ab = NULL;
 #ifdef ULLLAS_TEST_BACKEND
-    if (strcmp(cfg->backend, "null") == 0) return test_backend_create();
+    if (strcmp(cfg->backend, "null") == 0) ab = test_backend_create();
 #endif
 #ifdef HAS_ASIO
-    if (strcmp(cfg->backend, "asio") == 0) return asio_backend_create();
+    if (!ab && strcmp(cfg->backend, "asio") == 0) ab = asio_backend_create();
 #endif
 #ifdef HAS_COREAUDIO
-    if (strcmp(cfg->backend, "coreaudio") == 0) return coreaudio_backend_create();
+    if (!ab && strcmp(cfg->backend, "coreaudio") == 0) ab = coreaudio_backend_create();
 #endif
 #ifdef HAS_JACK
-    if (strcmp(cfg->backend, "jack") == 0) return jack_backend_create();
+    if (!ab && strcmp(cfg->backend, "jack") == 0) ab = jack_backend_create();
 #endif
-    fprintf(stderr, "No supported backend available for '%s'\n", cfg->backend);
-    return NULL;
+    if (!ab) {
+        fprintf(stderr, "No supported backend available for '%s'\n", cfg->backend);
+        return NULL;
+    }
+    ab->client_name = cfg->client_name;
+    return ab;
 }
 
 /* ----------------------------------------------------------------------

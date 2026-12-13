@@ -15,6 +15,8 @@ typedef struct {
 
     char backend[32];
     char device_name[256];
+    /* Optional stable audio-client name (currently used by JACK). */
+    char client_name[64];
     unsigned int sample_rate;
     unsigned int bit_depth;
     unsigned int buffer_size;

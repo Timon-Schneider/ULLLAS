@@ -6,6 +6,7 @@
  * every OS in CI.
  */
 
+#include "config.h"
 #include "drift_src.h"
 #include "fec.h"
 #include "pcm_proto.h"
@@ -445,7 +446,34 @@ static void test_drift_src(void) {
     drift_src_destroy(&s);
 }
 
+static void test_config_client_name(void) {
+    {
+        char *argv[] = {"ulllas", "send", "--jack-name", "ulllas-tx1", NULL};
+        Config cfg;
+        CHECK(config_parse(&cfg, 4, argv) == 0);
+        CHECK(strcmp(cfg.client_name, "ulllas-tx1") == 0);
+    }
+    {
+        char *argv[] = {"ulllas", "recv", "--client-name", "ulllas-rx2", NULL};
+        Config cfg;
+        CHECK(config_parse(&cfg, 4, argv) == 0);
+        CHECK(strcmp(cfg.client_name, "ulllas-rx2") == 0);
+    }
+    {
+        char *argv[] = {"ulllas", "recv", "--name", "rx3", NULL};
+        Config cfg;
+        CHECK(config_parse(&cfg, 4, argv) == 0);
+        CHECK(strcmp(cfg.client_name, "rx3") == 0);
+    }
+    {
+        char *argv[] = {"ulllas", "recv", "--jack-name", "bad:name", NULL};
+        Config cfg;
+        CHECK(config_parse(&cfg, 4, argv) != 0);
+    }
+}
+
 int main(void) {
+    test_config_client_name();
     test_header();
     test_pcm_roundtrip();
     test_fec();
