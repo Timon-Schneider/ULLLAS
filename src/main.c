@@ -343,7 +343,6 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
                 st->drift_comp_enabled, st->src_ratio, st->tx_rate.rate, st->rx_rate.rate,
                 st->underruns, (unsigned long long)st->src_starved);
         st->telemetry_lines++;
-        if ((st->telemetry_lines & 31u) == 0) fflush(st->telemetry);
     }
     st->telemetry_frames += (uint64_t)nframes;
 #endif
@@ -882,6 +881,7 @@ static int run_receiver(Config *cfg) {
         const char *tp = getenv("ULLLAS_TEST_TELEMETRY");
         if (tp && *tp) {
             st.telemetry = fopen(tp, "w");
+            if (st.telemetry) setvbuf(st.telemetry, NULL, _IOFBF, 1 << 20);
             st.telemetry_start = test_backend_now_seconds();
         }
     }

@@ -52,6 +52,7 @@ typedef HANDLE test_thread_t;
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
+#include <pthread/qos.h>
 #else
 #include <sys/resource.h>
 #endif
@@ -392,6 +393,10 @@ static int wav_out_open(TestBackend *tb, const char *path) {
     uint32_t byte_rate   = (uint32_t)tb->sample_rate * (uint32_t)tb->channels * 4u;
     uint16_t block_align = (uint16_t)(tb->channels * 4);
 
+    /* Keep the real-time callback from being blocked by small filesystem
+     * writes on hosted runners. */
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
+
     fwrite("RIFF", 1, 4, f);
     wr_u32(f, 0); /* patched at close */
     fwrite("WAVEfmt ", 1, 8, f);
@@ -514,8 +519,13 @@ static void raise_test_thread_priority(TestBackend *tb) {
     policy.computation = (uint32_t)(0.0005e9 * ns_to_abs);
     policy.constraint  = policy.period;
     policy.preemptible = 1;
-    thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
-                      (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    kern_return_t kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                                         (thread_policy_t)&policy,
+                                         THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (kr != KERN_SUCCESS) {
+        /* Fallback for runners where real-time scheduling is unavailable. */
+        (void)pthread_set_qos_class_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+    }
 #else
     struct sched_param param;
     memset(&param, 0, sizeof(param));

@@ -348,11 +348,16 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
         "ULLLAS_TEST_WAV_OUT": str(recv_wav),
         "ULLLAS_TEST_STATS": str(case_dir / "receiver_stats.json"),
         "ULLLAS_TEST_STATS_JSONL": str(case_dir / "receiver_stats.jsonl"),
-        "ULLLAS_TEST_TELEMETRY": str(case_dir / "receiver_telemetry.jsonl"),
         "ULLLAS_TEST_AUDIO_STATS": str(case_dir / "receiver_audio.json"),
         "ULLLAS_TEST_VERBOSE": "1",
         "ULLLAS_TEST_SEED": "1234",
     }
+    # High-rate telemetry is only needed for diagnostics.  Avoid adding file
+    # writes to the callback path on ordinary quick scenarios, especially on
+    # slower hosted macOS runners.
+    if (sc.drift_comp or sc.marker_every_ms > 0
+            or sc.expect in ("drift", "buffer", "diagnose")):
+        common["ULLLAS_TEST_TELEMETRY"] = str(case_dir / "receiver_telemetry.jsonl")
     env_rx = dict(os.environ, **common)
     env_rx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 4.5:.3f}"
     env_rx["ULLLAS_TEST_RX_CLOCK_PPM"] = f"{sc.rx_clock_ppm:.3f}"
@@ -438,7 +443,10 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             env_rx2["ULLLAS_TEST_WAV_OUT"] = str(case_dir / "received_2.wav")
             env_rx2["ULLLAS_TEST_STATS"] = str(case_dir / "receiver_stats_2.json")
             env_rx2["ULLLAS_TEST_STATS_JSONL"] = str(case_dir / "receiver_stats_2.jsonl")
-            env_rx2["ULLLAS_TEST_TELEMETRY"] = str(case_dir / "receiver_telemetry_2.jsonl")
+            if "ULLLAS_TEST_TELEMETRY" in env_rx:
+                env_rx2["ULLLAS_TEST_TELEMETRY"] = str(case_dir / "receiver_telemetry_2.jsonl")
+            else:
+                env_rx2.pop("ULLLAS_TEST_TELEMETRY", None)
             env_rx2["ULLLAS_TEST_AUDIO_STATS"] = str(case_dir / "receiver_audio_2.json")
             env_rx2["ULLLAS_TEST_READY"] = str(case_dir / "receiver_2.ready")
             env_rx2["ULLLAS_TEST_DURATION"] = f"{max(2.0, sc.duration - sc.receiver_kill_at + 3.5):.3f}"
@@ -590,10 +598,12 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                     "ULLLAS_TEST_VERBOSE": "1",
                     "ULLLAS_TEST_SEED": str(1234 + idx),
                     "ULLLAS_TEST_STATS_JSONL": str(case_dir / f"receiver_{idx}.stats.jsonl"),
-                    "ULLLAS_TEST_TELEMETRY": str(case_dir / f"receiver_{idx}.telemetry.jsonl"),
                     "ULLLAS_TEST_AUDIO_STATS": str(case_dir / f"receiver_{idx}.audio.json"),
                     "ULLLAS_TEST_READY": str(case_dir / f"receiver_{idx}.ready"),
                     "ULLLAS_TEST_RX_CLOCK_PPM": f"{sc.rx_clock_ppm:.3f}"})
+        if (sc.drift_comp or sc.marker_every_ms > 0
+                or sc.expect in ("drift", "buffer", "diagnose")):
+            env["ULLLAS_TEST_TELEMETRY"] = str(case_dir / f"receiver_{idx}.telemetry.jsonl")
         env["ULLLAS_TEST_WAV_OUT"] = str(case_dir / f"received_{idx}.wav")
         env["ULLLAS_TEST_STATS"] = str(case_dir / f"receiver_{idx}.stats.json")
         return env
