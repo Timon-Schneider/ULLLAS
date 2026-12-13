@@ -194,6 +194,15 @@ def start_proc(cmd: list[str], env: dict[str, str], log_path: Path) -> subproces
     return p
 
 
+def wait_for_path(path: Path, timeout: float = 5.0) -> bool:
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
+        if path.exists():
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def close_proc(p: Optional[subprocess.Popen]) -> None:
     if not p:
         return
@@ -347,6 +356,7 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     env_rx = dict(os.environ, **common)
     env_rx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 4.5:.3f}"
     env_rx["ULLLAS_TEST_RX_CLOCK_PPM"] = f"{sc.rx_clock_ppm:.3f}"
+    env_rx["ULLLAS_TEST_READY"] = str(case_dir / "receiver.ready")
     env_tx = dict(os.environ, **common)
     env_tx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 2.5:.3f}"
     env_tx["ULLLAS_TEST_TX_CLOCK_PPM"] = f"{sc.tx_clock_ppm:.3f}"
@@ -398,7 +408,8 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     failures: list[str] = []
     try:
         rx = start_proc(rx_cmd, env_rx, case_dir / "receiver.log")
-        time.sleep(0.35)
+        if not wait_for_path(case_dir / "receiver.ready"):
+            failures.append("receiver did not become ready")
         proxy = start_proc(proxy_cmd, dict(os.environ, PYTHONUNBUFFERED="1"),
                            case_dir / "proxy.log")
         time.sleep(0.20)
@@ -429,10 +440,12 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             env_rx2["ULLLAS_TEST_STATS_JSONL"] = str(case_dir / "receiver_stats_2.jsonl")
             env_rx2["ULLLAS_TEST_TELEMETRY"] = str(case_dir / "receiver_telemetry_2.jsonl")
             env_rx2["ULLLAS_TEST_AUDIO_STATS"] = str(case_dir / "receiver_audio_2.json")
+            env_rx2["ULLLAS_TEST_READY"] = str(case_dir / "receiver_2.ready")
             env_rx2["ULLLAS_TEST_DURATION"] = f"{max(2.0, sc.duration - sc.receiver_kill_at + 3.5):.3f}"
             # The proxy still forwards to the original port; rebinding the
             # receiver to the same port is the realistic recovery path.
             second_rx = start_proc(rx_cmd, env_rx2, case_dir / "receiver_2.log")
+            wait_for_path(case_dir / "receiver_2.ready")
 
         if sc.proxy_kill_at is not None:
             time.sleep(sc.proxy_kill_at)
@@ -579,6 +592,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                     "ULLLAS_TEST_STATS_JSONL": str(case_dir / f"receiver_{idx}.stats.jsonl"),
                     "ULLLAS_TEST_TELEMETRY": str(case_dir / f"receiver_{idx}.telemetry.jsonl"),
                     "ULLLAS_TEST_AUDIO_STATS": str(case_dir / f"receiver_{idx}.audio.json"),
+                    "ULLLAS_TEST_READY": str(case_dir / f"receiver_{idx}.ready"),
                     "ULLLAS_TEST_RX_CLOCK_PPM": f"{sc.rx_clock_ppm:.3f}"})
         env["ULLLAS_TEST_WAV_OUT"] = str(case_dir / f"received_{idx}.wav")
         env["ULLLAS_TEST_STATS"] = str(case_dir / f"receiver_{idx}.stats.json")
@@ -596,7 +610,10 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                 cmd += ["--fec", str(sc.fec)]
             if sc.drift_comp: cmd.append("--drift-comp")
             rx_procs[i] = start_proc(cmd, base_env("rx", i), case_dir / f"receiver_{i}.log")
-        time.sleep(0.25)
+        for i in range(n):
+            if not wait_for_path(case_dir / f"receiver_{i}.ready"):
+                failures.append(f"receiver {i} did not become ready")
+        time.sleep(0.10)
 
         for i in range(n):
             pcmd = [sys.executable, str(HERE / "netem_proxy.py"),
@@ -666,6 +683,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             env2["ULLLAS_TEST_STATS"] = str(case_dir / f"receiver_{idx}_restart.stats.json")
             env2["ULLLAS_TEST_STATS_JSONL"] = str(case_dir / f"receiver_{idx}_restart.stats.jsonl")
             env2["ULLLAS_TEST_TELEMETRY"] = str(case_dir / f"receiver_{idx}_restart.telemetry.jsonl")
+            env2["ULLLAS_TEST_READY"] = str(case_dir / f"receiver_{idx}_restart.ready")
             env2["ULLLAS_TEST_DURATION"] = f"{max(2.0, sc.duration - sc.receiver_kill_at + 3.5):.3f}"
             cmd = [str(bin_path), "recv", "--backend", "null", "--unicast",
                    "--bind", "127.0.0.1", "--port", str(rx_ports[idx]),
@@ -676,6 +694,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             if sc.fec: cmd += ["--fec", str(sc.fec)]
             if sc.drift_comp: cmd.append("--drift-comp")
             restart_rx = start_proc(cmd, env2, case_dir / f"receiver_{idx}_restart.log")
+            wait_for_path(case_dir / f"receiver_{idx}_restart.ready")
 
         deadline = t0 + sc.duration + 12.0
         def left() -> float:

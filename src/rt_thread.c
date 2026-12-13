@@ -97,7 +97,12 @@ int rt_lock_memory(void) {
     (void)0;
     return 0;
 #else
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+    /* Lock what is already allocated, but do not use MCL_FUTURE.  With a
+     * normal RLIMIT_MEMLOCK, MCL_FUTURE makes a later pthread_create() fail
+     * with EAGAIN because the new thread stack can no longer be locked.  The
+     * audio buffers are allocated before this call; future allocations are
+     * small and rare. */
+    if (mlockall(MCL_CURRENT) != 0) {
         rt_log_warn_once("rt: mlockall failed (try ulimit -l unlimited or set RLIMIT_MEMLOCK)");
         return -1;
     }

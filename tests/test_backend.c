@@ -48,6 +48,13 @@ typedef HANDLE test_thread_t;
 #include <sched.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#else
+#include <sys/resource.h>
+#endif
 typedef pthread_t test_thread_t;
 #endif
 
@@ -494,7 +501,38 @@ static unsigned int rng_next(TestBackend *tb) {
     return tb->rng;
 }
 
+static void raise_test_thread_priority(TestBackend *tb) {
+#ifdef _WIN32
+    (void)tb;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+#elif defined(__APPLE__)
+    mach_timebase_info_data_t timebase;
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS) return;
+    double ns_to_abs = (double)timebase.denom / (double)timebase.numer;
+    struct thread_time_constraint_policy policy;
+    policy.period      = (uint32_t)(tb->period * 1e9 * ns_to_abs);
+    policy.computation = (uint32_t)(0.0005e9 * ns_to_abs);
+    policy.constraint  = policy.period;
+    policy.preemptible = 1;
+    thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                      (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+#else
+    struct sched_param param;
+    memset(&param, 0, sizeof(param));
+    int policy = SCHED_FIFO;
+    int maxp   = sched_get_priority_max(policy);
+    int minp   = sched_get_priority_min(policy);
+    param.sched_priority = minp + (maxp - minp) * 3 / 4;
+    if (pthread_setschedparam(pthread_self(), policy, &param) != 0) {
+        /* No CAP_SYS_NICE: a nicer-than-normal priority still helps when the
+         * runner is busy. Ignore failure; this is only the test harness. */
+        setpriority(PRIO_PROCESS, 0, -10);
+    }
+#endif
+}
+
 static void backend_thread(TestBackend *tb) {
+    raise_test_thread_priority(tb);
     tb->wall_start = now_seconds();
     tb->start_time = tb->wall_start;
     tb->next_time  = tb->start_time;

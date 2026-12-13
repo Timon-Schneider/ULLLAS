@@ -181,6 +181,15 @@ static void test_stats_append(const char *path, const char *json) {
     fputc('\n', f);
     fclose(f);
 }
+
+static void test_mark_ready(void) {
+    const char *path = getenv("ULLLAS_TEST_READY");
+    if (!path || !*path) return;
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fputs("ready\n", f);
+    fclose(f);
+}
 #endif
 
 /* ----------------------------------------------------------------------
@@ -644,6 +653,9 @@ static int run_sender(Config *cfg) {
         udp_sender_destroy(&st.tx);
         return -1;
     }
+#ifdef ULLLAS_TEST_BACKEND
+    test_mark_ready();
+#endif
 
     fprintf(stderr, "ULLLAS sender: %d ch @ %u Hz, %u-bit, buffer %u -> %s%s\n", st.channels, (unsigned)st.sample_rate,
             cfg->bit_depth, (unsigned)st.buffer_size, cfg->target_addr, fec > 0 ? " [FEC]" : "");
@@ -885,6 +897,9 @@ static int run_receiver(Config *cfg) {
         rb_destroy(&st.rb);
         return -1;
     }
+#ifdef ULLLAS_TEST_BACKEND
+    test_mark_ready();
+#endif
 
     fprintf(stderr,
             "ULLLAS receiver: %d ch @ %u Hz, %u-bit, buffer %u, jitter %u pkts (%d frames)%s%s%s -> port %u\n",
