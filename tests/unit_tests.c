@@ -287,6 +287,21 @@ static void test_fec(void) {
         CHECK(cap.calls < 64);
         fec_rx_destroy(&rx);
     }
+
+    /* Sequence-space wrap near UINT32_MAX must not make the window-advance
+     * loop run forever after `head + window` wraps. */
+    {
+        FecRxState rx;
+        CHECK(fec_rx_init(&rx, 2, 1) == 0);
+        FecCapture cap;
+        memset(&cap, 0, sizeof(cap));
+        uint8_t one = 0x55;
+        fec_rx_process(&rx, 0xFFFFFFFFu, 0, 128, &one, 1, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0u, 0, 128, &one, 1, fec_capture_cb, &cap);
+        fec_rx_flush(&rx, fec_capture_cb, &cap);
+        CHECK(cap.calls < 64);
+        fec_rx_destroy(&rx);
+    }
 }
 
 /* ---------------------------------------------------------------------- */

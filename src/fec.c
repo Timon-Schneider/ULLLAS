@@ -202,33 +202,40 @@ void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_sa
         st->started = 1;
     }
 
+    /* Use signed 32-bit distances for sequence arithmetic.  A plain
+     * `seq >= head + window` check wraps when the sequence is near UINT32_MAX
+     * and makes the advance loop run forever (libFuzzer found this). */
+    int32_t sdiff = (int32_t)(seq - st->head_seq);
+
     /* Sender restart / large backwards jump: drop everything and re-arm. */
-    if (seq + (uint32_t)(st->window_size * 4) < st->head_seq) {
+    if (sdiff < -(int32_t)(st->window_size * 4)) {
         fec_rx_flush(st, emit, ud);
         fec_rx_reset(st);
         uint32_t group_first = seq - (seq % (uint32_t)st->window_size);
         st->head_seq         = group_first;
         st->head_idx         = 0;
         st->started          = 1;
+        sdiff                = (int32_t)(seq - st->head_seq);
     }
 
     /* If incoming seq is older than head, it's a late duplicate - drop. */
-    if (seq < st->head_seq) return;
+    if (sdiff < 0) return;
 
     /* A huge forward jump would otherwise make the loop below advance the
      * window billions of times.  Flush what we have and re-arm instead. */
-    if ((uint32_t)(seq - st->head_seq) > (uint32_t)(st->window_size * 4096)) {
+    if (sdiff > (int32_t)(st->window_size * 4096)) {
         fec_rx_flush(st, emit, ud);
         fec_rx_reset(st);
         uint32_t group_first = seq - (seq % (uint32_t)st->window_size);
         st->head_seq         = group_first;
         st->head_idx         = 0;
         st->started          = 1;
+        sdiff                = (int32_t)(seq - st->head_seq);
     }
 
     /* Advance window until the seq fits. Each advance may finalize an
      * older group (attempt recovery, then emit). */
-    while (seq >= st->head_seq + (uint32_t)st->window_size) {
+    while ((int32_t)(seq - st->head_seq) >= (int32_t)st->window_size) {
         try_recover_group(st);
         for (int i = 0; i < st->window_size; i++) emit_head_slot(st, emit, ud);
     }

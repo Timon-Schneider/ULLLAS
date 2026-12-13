@@ -102,7 +102,7 @@ jobs:
           cmake --build build-fuzz --target ulllas_fuzz_protocol --parallel
 
       - name: Run libFuzzer (60 s)
-        run: ./build-fuzz/ulllas_fuzz_protocol -max_total_time=60 -rss_limit_mb=2048
+        run: ./build-fuzz/ulllas_fuzz_protocol -max_total_time=60 -timeout=10 -rss_limit_mb=2048
 
       - name: Build ASAN/UBSAN receiver
         run: |
