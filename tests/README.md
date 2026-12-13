@@ -215,7 +215,7 @@ Two layers:
 ## Testing on other operating systems without a second PC
 
 - **Linux/macOS in CI**: `.github/workflows/tests.yml` builds and runs the same
-  unit + quick E2E suite on `windows-latest`, `ubuntu-22.04` and `macos-14`.
+  unit + quick E2E suite on `windows-latest`, `ubuntu-22.04` and `macos-15`.
   This catches portability, compiler and platform-socket differences.  The
   Linux job also builds ASAN/UBSAN test binaries and runs libFuzzer.
 - **Local Linux**: install a WSL2 distro (or Docker Desktop) and run the Linux

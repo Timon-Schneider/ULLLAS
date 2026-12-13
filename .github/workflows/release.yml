@@ -69,7 +69,7 @@ jobs:
 
   macos:
     # arm64 runner; cross-compiles the x86_64 slice too -> universal binary.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
