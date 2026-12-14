@@ -114,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rate", type=float, default=1500.0, help="packets per second")
     ap.add_argument("--seed", type=int, default=424242)
     ap.add_argument("--mode", choices=["all", "header", "mutate", "state"], default="all")
+    ap.add_argument("--recover-seconds", type=float, default=1.5,
+                    help="after fuzzing, send a valid stream and verify recovery")
     ap.add_argument("--out", default="tests/out/fuzz")
     args = ap.parse_args(argv)
 
@@ -130,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     env.update({
         "ULLLAS_TEST_DURATION": f"{args.seconds + 4.0:.2f}",
         "ULLLAS_TEST_STATS": str(stats),
+        "ULLLAS_TEST_STATS_JSONL": str(out / "receiver_stats.jsonl"),
         "ULLLAS_TEST_VERBOSE": "1",
         "ULLLAS_TEST_SEED": str(args.seed),
     })
@@ -180,6 +183,32 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 next_tick = time.perf_counter()
         if failure is None:
+            # A receiver that survives garbage but has wedged its protocol
+            # state is still broken.  Send a fresh valid group and verify it
+            # is processed.
+            before_packets = 0
+            try:
+                for line in (out / "receiver_stats.jsonl").read_text().splitlines():
+                    row = json.loads(line)
+                    before_packets = max(before_packets, int(row.get("packets_rx", 0)))
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+            base = 0x80000000
+            base -= base % 5
+            data_packet = valid_packet(rng, 0, 24, 2, 128, 0, 4)
+            for group in range(3):
+                seq0 = base + group * 5
+                for i in range(4):
+                    pkt = bytearray(data_packet)
+                    pkt[4:8] = struct.pack("<I", (seq0 + i) & 0xFFFFFFFF)
+                    sock.sendto(bytes(pkt), ("127.0.0.1", port))
+                parity = bytearray(data_packet)
+                parity[4:8] = struct.pack("<I", (seq0 + 4) & 0xFFFFFFFF)
+                parity[24] = 1  # PCM_FLAG_PARITY, after 28-byte header? see below
+                sock.sendto(bytes(parity), ("127.0.0.1", port))
+                sent += 5
+            time.sleep(max(0.2, args.recover_seconds))
+        if failure is None:
             # Let the receiver's own duration timer finish.
             try:
                 proc.wait(timeout=args.seconds + 8)
@@ -190,6 +219,18 @@ def main(argv: list[str] | None = None) -> int:
             failure = f"receiver exited {proc.returncode}"
         if failure is None and not stats.exists():
             failure = "receiver did not write stats"
+        if failure is None:
+            after_packets = 0
+            try:
+                after_packets = int(json.loads(stats.read_text()).get("packets_rx", 0))
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+            if after_packets < before_packets + 4:
+                failure = (f"receiver did not recover after fuzzing "
+                           f"(packets_rx {before_packets} -> {after_packets})")
+            else:
+                print(f"[fuzz] recovery check: packets_rx {before_packets} -> {after_packets}",
+                      flush=True)
     finally:
         sock.close()
         if proc.poll() is None:

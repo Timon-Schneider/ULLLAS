@@ -83,6 +83,8 @@ typedef struct {
     int buffer_size;
     int num_in;
     int num_out;
+    int out_map[TEST_MAX_CHANNELS];      /* callback channel -> file channel */
+    int out_map_inv[TEST_MAX_CHANNELS];  /* file channel -> callback channel */
 
     audio_callback_t callback;
     void            *userdata;
@@ -127,6 +129,10 @@ typedef struct {
     uint64_t late_callbacks;
     uint64_t input_underruns;
     uint64_t jitter_events;
+    double   late_total_s;
+    double   late_max_s;
+    double   busy_total_s;
+    double   busy_max_s;
 
     /* Latency markers (sender only). */
     uint64_t marker_interval_frames;
@@ -167,6 +173,25 @@ double test_backend_now_seconds(void) {
     return now_seconds();
 }
 
+#if defined(__APPLE__)
+/* mach_wait_until() takes absolute mach ticks; unlike nanosleep() it is not
+ * routed through the Unix interval timer, which can coalesce short sleeps on
+ * hosted macOS runners. */
+static uint64_t seconds_to_mach_ticks(double seconds) {
+    static double ticks_per_second = 0.0;
+    if (ticks_per_second <= 0.0) {
+        mach_timebase_info_data_t timebase;
+        if (mach_timebase_info(&timebase) == KERN_SUCCESS && timebase.numer != 0) {
+            ticks_per_second = 1e9 * (double)timebase.denom / (double)timebase.numer;
+        } else {
+            ticks_per_second = 1e9;
+        }
+    }
+    if (seconds <= 0.0) return 0;
+    return (uint64_t)(seconds * ticks_per_second);
+}
+#endif
+
 static void sleep_until(double deadline) {
     for (;;) {
         double remaining = deadline - now_seconds();
@@ -179,6 +204,15 @@ static void sleep_until(double deadline) {
         } else {
             YieldProcessor();
         }
+#elif defined(__APPLE__)
+        if (remaining > 0.0005) {
+            uint64_t wait_ticks = seconds_to_mach_ticks(remaining - 0.0005);
+            if (wait_ticks > 0) {
+                (void)mach_wait_until(mach_absolute_time() + wait_ticks);
+            }
+        }
+        /* Busy-wait the final half millisecond so a 64/128 frame callback is
+         * not rounded to the OS scheduler tick. */
 #else
         if (remaining > 0.003) {
             struct timespec ts;
@@ -306,7 +340,8 @@ static int wav_load(const char *path, int want_channels, int want_rate, TestWav 
         fprintf(stderr, "test backend: WAV rate %d != requested %d\n", file_rate, want_rate);
         return -1;
     }
-    if (!((bits == 16) || (bits == 24) || (bits == 32))) {
+    if (!((bits == 16) || (bits == 24) || (bits == 32) ||
+          (is_float && bits == 64))) {
         free(buf);
         fprintf(stderr, "test backend: unsupported WAV bit depth %d\n", bits);
         return -1;
@@ -491,8 +526,9 @@ static void write_outputs(TestBackend *tb, int nframes) {
     if (!tb->out_file || tb->num_out <= 0) return;
     for (int i = 0; i < nframes; i++) {
         for (int ch = 0; ch < tb->num_out; ch++) {
+            int src = tb->out_map_inv[ch];
             tb->interleaved[(size_t)i * (size_t)tb->num_out + (size_t)ch] =
-                tb->out_planar[ch][i];
+                (src >= 0 && src < tb->num_out) ? tb->out_planar[src][i] : 0;
         }
     }
     size_t samples = (size_t)nframes * (size_t)tb->num_out;
@@ -511,6 +547,10 @@ static void raise_test_thread_priority(TestBackend *tb) {
     (void)tb;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 #elif defined(__APPLE__)
+    /* QoS first: it works without privileges and remains in effect even when
+     * the kernel accepts the real-time policy but the hosted runner cannot
+     * honour it. */
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     mach_timebase_info_data_t timebase;
     if (mach_timebase_info(&timebase) != KERN_SUCCESS) return;
     double ns_to_abs = (double)timebase.denom / (double)timebase.numer;
@@ -519,13 +559,9 @@ static void raise_test_thread_priority(TestBackend *tb) {
     policy.computation = (uint32_t)(0.0005e9 * ns_to_abs);
     policy.constraint  = policy.period;
     policy.preemptible = 1;
-    kern_return_t kr = thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
-                                         (thread_policy_t)&policy,
-                                         THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-    if (kr != KERN_SUCCESS) {
-        /* Fallback for runners where real-time scheduling is unavailable. */
-        (void)pthread_set_qos_class_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
-    }
+    (void)thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+                            (thread_policy_t)&policy,
+                            THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 #else
     struct sched_param param;
     memset(&param, 0, sizeof(param));
@@ -555,13 +591,21 @@ static void backend_thread(TestBackend *tb) {
         double scale = tb->clock_scale + tb->clock_ramp_ppm_per_s * elapsed * 1e-6;
         if (scale < 0.5) scale = 0.5;
         if (scale > 1.5) scale = 1.5;
-        if (now - tb->next_time > tb->period * 2.0) tb->late_callbacks++;
-        if (now - tb->next_time > tb->period * 8.0) {
-            /* We fell far behind (debugger, suspend, CI hiccup).  Re-anchor
-             * instead of calling the callback in a tight catch-up burst. */
+        double lateness = now - tb->next_time;
+        if (lateness > 0.0) {
+            tb->late_total_s += lateness;
+            if (lateness > tb->late_max_s) tb->late_max_s = lateness;
+        }
+        if (lateness > tb->period * 2.0) {
+            tb->late_callbacks++;
+            /* A stalled hosted runner must not trigger a catch-up burst:
+             * running several callbacks back-to-back drains the receiver's
+             * jitter buffer faster than the network can refill it and shows
+             * up as a false dropout.  Re-anchor to wall time instead. */
             tb->next_time = now;
         }
 
+        double work_start = now_seconds();
         int nframes = tb->buffer_size;
         if (tb->num_in > 0) fill_inputs(tb, nframes);
         if (tb->num_out > 0) {
@@ -575,6 +619,9 @@ static void backend_thread(TestBackend *tb) {
                          tb->num_out > 0 ? tb->out_planar : NULL, nframes, tb->userdata);
         }
         if (tb->num_out > 0) write_outputs(tb, nframes);
+        double work = now_seconds() - work_start;
+        tb->busy_total_s += work;
+        if (work > tb->busy_max_s) tb->busy_max_s = work;
         tb->callbacks++;
 
         tb->next_time += tb->period * scale;
@@ -627,6 +674,31 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     tb->callback    = cb;
     tb->userdata    = userdata;
     tb->period      = (double)buffer_size / (double)sample_rate;
+
+    for (int i = 0; i < TEST_MAX_CHANNELS; i++) {
+        tb->out_map[i] = i;
+        tb->out_map_inv[i] = i;
+    }
+    if (num_out_ch > 0) {
+        const char *map = getenv("ULLLAS_TEST_OUT_MAP");
+        if (map && *map) {
+            const char *p = map;
+            for (int i = 0; i < num_out_ch; i++) {
+                char *end = NULL;
+                long  v   = strtol(p, &end, 10);
+                if (end == p || v < 0 || v >= num_out_ch) return -1;
+                tb->out_map[i] = (int)v;
+                p = end;
+                if (*p == ',') p++;
+            }
+            if (*p != '\0') return -1;
+            for (int i = 0; i < num_out_ch; i++) tb->out_map_inv[i] = -1;
+            for (int i = 0; i < num_out_ch; i++) {
+                if (tb->out_map_inv[tb->out_map[i]] != -1) return -1;
+                tb->out_map_inv[tb->out_map[i]] = i;
+            }
+        }
+    }
 
     if (tb->channels < 1 || tb->channels > TEST_MAX_CHANNELS) {
         fprintf(stderr, "test backend: bad channel count %d\n", tb->channels);
@@ -769,16 +841,22 @@ static void test_write_audio_stats(TestBackend *tb) {
     double wall = tb->wall_end > tb->wall_start ? tb->wall_end - tb->wall_start : 0.0;
     double frames = tb->is_sender ? (double)tb->in_pos : (double)tb->out_frames;
     double rate = wall > 1e-9 ? frames / wall : 0.0;
+    double busy_avg_ms = tb->callbacks ? tb->busy_total_s / (double)tb->callbacks * 1000.0 : 0.0;
+    double late_avg_ms = tb->callbacks ? tb->late_total_s / (double)tb->callbacks * 1000.0 : 0.0;
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f,
             "{\"role\":\"%s\",\"clock_ppm\":%.6f,\"clock_scale\":%.9f,"
             "\"clock_ramp_ppm_per_s\":%.6f,\"callbacks\":%llu,\"wall_s\":%.6f,"
             "\"frames\":%.0f,\"effective_rate\":%.6f,\"late_callbacks\":%llu,"
+            "\"late_avg_ms\":%.4f,\"late_max_ms\":%.4f,"
+            "\"callback_busy_avg_ms\":%.4f,\"callback_busy_max_ms\":%.4f,"
             "\"input_underruns\":%llu,\"jitter_events\":%llu}\n",
             tb->is_sender ? "sender" : "receiver", tb->clock_ppm, tb->clock_scale,
             tb->clock_ramp_ppm_per_s, (unsigned long long)tb->callbacks, wall, frames,
             rate, (unsigned long long)tb->late_callbacks,
+            late_avg_ms, tb->late_max_s * 1000.0,
+            busy_avg_ms, tb->busy_max_s * 1000.0,
             (unsigned long long)tb->input_underruns, (unsigned long long)tb->jitter_events);
     fclose(f);
 }

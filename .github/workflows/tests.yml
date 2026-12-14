@@ -48,13 +48,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: msys2 {0}
         run: |
-          cmake -G "MinGW Makefiles" -S . -B build -DULLLAS_BUILD_TESTS=ON
+          cmake -G "MinGW Makefiles" -S . -B build -DULLLAS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
 
       - name: Configure + build (Unix)
         if: runner.os != 'Windows'
         run: |
-          cmake -S . -B build -DULLLAS_BUILD_TESTS=ON
+          cmake -S . -B build -DULLLAS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
 
       - name: Unit tests (Windows)
@@ -67,14 +67,25 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
       - name: Headless end-to-end suite
-        run: python tests/tools/run_suite.py --quick --out tests/out/ci
+        if: ${{ !cancelled() }}
+        run: python tests/tools/ci_run.py --report tests/out/ci/report.md -- python tests/tools/run_suite.py --quick --no-plots --out tests/out/ci
+
+      - name: Oracle self-tests
+        if: ${{ !cancelled() }}
+        run: python -m unittest discover -s tests/tools -p "test_*.py" -v
+
+      - name: Full headless suite (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python tests/tools/ci_run.py --report tests/out/ci-full/report.md -- python tests/tools/run_suite.py --full --no-plots --out tests/out/ci-full
 
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-report-${{ runner.os }}
-          path: tests/out/ci
+          path: |
+            tests/out/ci
+            tests/out/ci-full
           if-no-files-found: ignore
 
   fuzz:
@@ -110,13 +121,20 @@ jobs:
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-          cmake --build build-asan --target ulllas_test --parallel
+          cmake --build build-asan --target ulllas_test ulllas_unit --parallel
+
+      - name: Unit tests under ASAN/UBSAN
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: python tests/tools/ci_run.py -- ./build-asan/ulllas_unit
 
       - name: Black-box UDP fuzz under ASAN
+        if: ${{ !cancelled() }}
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: python tests/tools/fuzz_udp.py --binary build-asan/ulllas_test --seconds 10 --out tests/out/fuzz-asan
+        run: python tests/tools/ci_run.py -- python tests/tools/fuzz_udp.py --binary build-asan/ulllas_test --seconds 10 --out tests/out/fuzz-asan
 
       - name: Upload fuzz logs
         if: always()

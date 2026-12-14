@@ -56,29 +56,40 @@ class Profile:
     outage_len_min_s: float = 0.0
     outage_len_max_s: float = 0.0
     mute: bool = False
+    # Keep packets in send order.  Profiles whose name promises loss but not
+    # reordering use this; a loaded host can deliver a burst of datagrams to
+    # the Python proxy with one timestamp, and independent random delays then
+    # reorder packets even when the configured jitter is small.
+    preserve_order: bool = False
 
 
 PROFILES = {
     "clean": Profile(),
-    "lan": Profile(delay_ms=0.2, jitter_ms=0.1),
+    "lan": Profile(delay_ms=0.2, jitter_ms=0.1, preserve_order=True),
     # Jitter below one packet period keeps packets in order (loss-only).
-    "wifi": Profile(delay_ms=1.0, jitter_ms=1.0, loss=0.01),
-    "lossy": Profile(delay_ms=1.0, jitter_ms=0.2, loss=0.02),
+    "wifi": Profile(delay_ms=1.0, jitter_ms=1.0, loss=0.01,
+                    preserve_order=True),
+    "lossy": Profile(delay_ms=1.0, jitter_ms=0.2, loss=0.02,
+                     preserve_order=True),
     "bursty": Profile(delay_ms=2.0, jitter_ms=1.0, loss=0.01,
-                      burst_start=0.02, burst_min=2, burst_max=8),
+                      burst_start=0.02, burst_min=2, burst_max=8,
+                      preserve_order=True),
     "bad_wifi": Profile(delay_ms=3.0, jitter_ms=2.0, loss=0.02,
                         burst_start=0.02, burst_min=5, burst_max=40,
                         duplicate=0.005),
     "congested": Profile(delay_ms=25.0, jitter_ms=2.0, loss=0.01,
-                         duplicate=0.002),
+                         duplicate=0.002, preserve_order=True),
     # A clean outage window with plenty of time to recover afterwards.
     "blackout": Profile(delay_ms=0.5, jitter_ms=0.5,
-                        outage_start_s=3.0, outage_len_s=2.0),
+                        outage_start_s=3.0, outage_len_s=2.0,
+                        preserve_order=True),
     "cutoff": Profile(delay_ms=0.5, jitter_ms=0.5,
-                      outage_start_s=4.0, outage_len_s=4.0),
+                      outage_start_s=4.0, outage_len_s=4.0,
+                      preserve_order=True),
     "random_cutoff": Profile(delay_ms=0.5, jitter_ms=0.5,
                              outage_every_min_s=3.0, outage_every_max_s=7.0,
-                             outage_len_min_s=0.5, outage_len_max_s=1.5),
+                             outage_len_min_s=0.5, outage_len_max_s=1.5,
+                             preserve_order=True),
     # Jitter is large enough to reorder packets; FEC/PLC gets a workout.
     "reorder": Profile(delay_ms=2.0, jitter_ms=10.0, loss=0.005),
     "reorder_mild": Profile(delay_ms=2.0, jitter_ms=4.0, loss=0.005),
@@ -171,6 +182,7 @@ class Emulator:
         self.forward_addr = split_host_port(args.forward)
         self.queue: list[tuple[float, int, bytes, Optional[dict], float]] = []
         self.counter = 0
+        self.last_release = 0.0
         self.burst_remaining = 0
         self.blackout_active = False
         self.outage_active = False
@@ -282,6 +294,9 @@ class Emulator:
     def enqueue(self, data: bytes, hdr: Optional[dict], delay: float, t: float) -> None:
         self.counter += 1
         release = t + delay
+        if self.profile.preserve_order and release < self.last_release:
+            release = self.last_release
+        self.last_release = release
         heapq.heappush(self.queue, (release, self.counter, data, hdr, delay))
         self.stats.queued += 1
         self.stats.max_queue = max(self.stats.max_queue, len(self.queue))

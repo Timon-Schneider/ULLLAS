@@ -31,6 +31,17 @@ static int g_checks   = 0;
         }                                                                                                              \
     } while (0)
 
+/* A documented product defect is still a test failure.  The local findings
+ * ledger explains the issue; the assertion must not be skipped or downgraded. */
+#define CHECK_DOCUMENTED(cond, issue)                                                                                  \
+    do {                                                                                                               \
+        g_checks++;                                                                                                    \
+        if (!(cond)) {                                                                                                 \
+            fprintf(stderr, "FAIL %s:%d: %s [%s]\n", __FILE__, __LINE__, #cond, issue);                               \
+            g_failures++;                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
 static uint32_t rng_state = 0x12345678u;
 static uint32_t rnd(void) {
     rng_state = rng_state * 1664525u + 1013904223u;
@@ -173,19 +184,22 @@ typedef struct {
     int      calls;
     int      nulls;
     int      recovered;
+    size_t   copy_len; /* payload_size of the test currently running */
     uint32_t seq[64];
+    uint16_t ns[64];
     int      rec[64];
     uint8_t  payload[64][32];
 } FecCapture;
 
 static void fec_capture_cb(uint32_t seq, uint16_t num_samples, const uint8_t *payload, int recovered, void *ud) {
-    (void)num_samples;
     FecCapture *c = (FecCapture *)ud;
     if (c->calls >= 64) return;
+    if (c->copy_len > sizeof(c->payload[0])) c->copy_len = sizeof(c->payload[0]);
     c->seq[c->calls] = seq;
+    c->ns[c->calls] = num_samples;
     c->rec[c->calls] = recovered;
     if (payload) {
-        memcpy(c->payload[c->calls], payload, 32);
+        memcpy(c->payload[c->calls], payload, c->copy_len);
         if (recovered) c->recovered++;
     } else {
         c->nulls++;
@@ -218,6 +232,7 @@ static void test_fec(void) {
         }
     }
     CHECK(emitted == 1);
+    fec_tx_destroy(&tx);
     CHECK(fec_tx_init(&tx, 1, psize) != 0);
     fec_tx_destroy(&tx);
 
@@ -227,6 +242,7 @@ static void test_fec(void) {
         CHECK(fec_rx_init(&rx, group, psize) == 0);
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
+        cap.copy_len = (size_t)psize;
 
         for (int i = 0; i < 4; i++) {
             if (i == 2) continue;
@@ -248,6 +264,7 @@ static void test_fec(void) {
         CHECK(fec_rx_init(&rx, group, psize) == 0);
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
+        cap.copy_len = (size_t)psize;
         fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
         fec_rx_process(&rx, 3, 0, 128, data[3], psize, fec_capture_cb, &cap);
         fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
@@ -265,6 +282,7 @@ static void test_fec(void) {
         CHECK(fec_rx_init(&rx, group, psize) == 0);
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
+        cap.copy_len = (size_t)psize;
         fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
         fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
         fec_rx_process(&rx, 1, 0, 128, data[1], 4, fec_capture_cb, &cap); /* truncated */
@@ -282,6 +300,7 @@ static void test_fec(void) {
         CHECK(fec_rx_init(&rx, group, psize) == 0);
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
+        cap.copy_len = (size_t)psize;
         fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
         fec_rx_process(&rx, 0x10000000u, 0, 128, data[1], psize, fec_capture_cb, &cap);
         CHECK(cap.calls < 64);
@@ -295,6 +314,7 @@ static void test_fec(void) {
         CHECK(fec_rx_init(&rx, 2, 1) == 0);
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
+        cap.copy_len = 1; /* this block uses a one-byte payload */
         uint8_t one = 0x55;
         fec_rx_process(&rx, 0xFFFFFFFFu, 0, 128, &one, 1, fec_capture_cb, &cap);
         fec_rx_process(&rx, 0u, 0, 128, &one, 1, fec_capture_cb, &cap);
@@ -307,6 +327,156 @@ static void test_fec(void) {
 /* ---------------------------------------------------------------------- */
 /* PLC                                                                    */
 /* ---------------------------------------------------------------------- */
+
+static void test_fec_reorder_and_flush(void) {
+    const int group = 4;
+    const int psize = 16;
+    uint8_t data[4][16];
+    uint8_t parity[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 16; j++) data[i][j] = (uint8_t)(i * 31 + j * 7 + 1);
+
+    FecTxState tx;
+    CHECK(fec_tx_init(&tx, group, psize) == 0);
+    for (int i = 0; i < group; i++) {
+        int r = fec_tx_on_data(&tx, data[i], psize);
+        if (i == group - 1) {
+            CHECK(r == 1);
+            memcpy(parity, fec_tx_parity_buf(&tx), psize);
+            fec_tx_clear_after_emit(&tx);
+        }
+    }
+    fec_tx_destroy(&tx);
+
+    /* Parity arrives before the last data packet: the group must be
+     * recovered and emitted, and the late original must be dropped. */
+    {
+        FecRxState rx;
+        FecCapture cap;
+        CHECK(fec_rx_init(&rx, group, psize) == 0);
+        memset(&cap, 0, sizeof(cap));
+        cap.copy_len = (size_t)psize;
+        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 1, 0, 128, data[1], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 3, 0, 128, data[3], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
+        CHECK(cap.calls == 4);
+        CHECK(cap.recovered == 1);
+        CHECK(cap.seq[2] == 2);
+        CHECK(cap.rec[2] == 1);
+        CHECK(memcmp(cap.payload[2], data[2], psize) == 0);
+        fec_rx_process(&rx, 2, 0, 128, data[2], psize, fec_capture_cb, &cap);
+        CHECK(cap.calls == 4); /* late original ignored */
+        fec_rx_destroy(&rx);
+    }
+
+    /* A sender that stops mid-group must not emit NULLs for packets that
+     * were never sent. */
+    {
+        FecRxState rx;
+        FecCapture cap;
+        CHECK(fec_rx_init(&rx, group, psize) == 0);
+        memset(&cap, 0, sizeof(cap));
+        cap.copy_len = (size_t)psize;
+        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 1, 0, 128, data[1], psize, fec_capture_cb, &cap);
+        fec_rx_flush(&rx, fec_capture_cb, &cap);
+        CHECK(cap.calls == 2);
+        CHECK(cap.nulls == 0);
+        fec_rx_destroy(&rx);
+    }
+
+    /* A huge forward jump must re-arm; a following group must still be
+     * emitted instead of leaving the receiver permanently confused. */
+    {
+        FecRxState rx;
+        FecCapture cap;
+        CHECK(fec_rx_init(&rx, group, psize) == 0);
+        memset(&cap, 0, sizeof(cap));
+        cap.copy_len = (size_t)psize;
+        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0x10000000u, 0, 128, data[1], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0x10000001u, 0, 128, data[2], psize, fec_capture_cb, &cap);
+        CHECK(cap.calls < 64);
+        fec_rx_destroy(&rx);
+    }
+}
+
+static void test_fec_sequence_wrap(void) {
+    const int psize = 4;
+    uint8_t a[4] = {1, 2, 3, 4};
+    uint8_t b[4] = {5, 6, 7, 8};
+    uint8_t parity[4];
+    for (int i = 0; i < psize; i++) parity[i] = (uint8_t)(a[i] ^ b[i]);
+
+    FecRxState rx;
+    FecCapture cap;
+    CHECK(fec_rx_init(&rx, 2, psize) == 0);
+    memset(&cap, 0, sizeof(cap));
+    cap.copy_len = (size_t)psize;
+    fec_rx_process(&rx, 0xFFFFFFFFu, 0, 128, a, psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 0u, 0, 128, b, psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 1u, 1, 128, parity, psize, fec_capture_cb, &cap);
+    fec_rx_flush(&rx, fec_capture_cb, &cap);
+    CHECK_DOCUMENTED(cap.calls == 2 && cap.nulls == 0
+                    && cap.seq[0] == 0xFFFFFFFFu && cap.seq[1] == 0u,
+                "FEC parity-slot detection breaks when the group wraps UINT32_MAX");
+    fec_rx_destroy(&rx);
+}
+
+
+static void test_fec_short_oversized(void) {
+    const int psize = 8;
+    uint8_t data[4][8];
+    uint8_t payload32[32];
+    uint8_t parity[8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 8; j++) data[i][j] = (uint8_t)(i * 17 + j + 1);
+    for (int i = 0; i < 32; i++) payload32[i] = (uint8_t)(i * 3 + 1);
+
+    FecTxState tx;
+    CHECK(fec_tx_init(&tx, 4, psize) == 0);
+    for (int i = 0; i < 4; i++) {
+        int r = fec_tx_on_data(&tx, data[i], psize);
+        if (i == 3) {
+            CHECK(r == 1);
+            memcpy(parity, fec_tx_parity_buf(&tx), psize);
+            fec_tx_clear_after_emit(&tx);
+        }
+    }
+    fec_tx_destroy(&tx);
+
+    FecRxState rx;
+    FecCapture cap;
+    CHECK(fec_rx_init(&rx, 4, psize) == 0);
+    memset(&cap, 0, sizeof(cap));
+    cap.copy_len = (size_t)psize;
+    fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 1, 0, 128, data[1], psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 2, 0, 128, data[2], 3, fec_capture_cb, &cap); /* short */
+    fec_rx_process(&rx, 3, 0, 128, payload32, sizeof(payload32), fec_capture_cb, &cap); /* oversized */
+    fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
+    CHECK(cap.calls == 4);
+    CHECK(cap.nulls == 0);
+    CHECK(cap.recovered == 1); /* short packet 2 recovered */
+    fec_rx_destroy(&rx);
+
+    /* Mismatched sample counts must not crash or corrupt the group. */
+    FecRxState rx2;
+    FecCapture cap2;
+    CHECK(fec_rx_init(&rx2, 4, psize) == 0);
+    memset(&cap2, 0, sizeof(cap2));
+    cap2.copy_len = (size_t)psize;
+    fec_rx_process(&rx2, 0, 0, 128, data[0], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 1, 0, 64, data[1], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 2, 0, 96, data[2], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 3, 0, 64, data[3], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 4, 1, 64, parity, psize, fec_capture_cb, &cap2);
+    CHECK(cap2.calls == 4);
+    CHECK(cap2.nulls == 0);
+    fec_rx_destroy(&rx2);
+}
+
 
 static void test_plc(void) {
     PlcState p;
@@ -335,6 +505,20 @@ static void test_plc(void) {
         CHECK(cur <= prev);
         prev = cur;
     }
+
+    /* Consecutive 128-frame losses (the real packet size) must continue the
+     * fade from where the previous concealment ended, not restart at full
+     * amplitude.  A restart produces a sawtooth every packet. */
+    plc_init(&p, 2, 48000, 1);
+    plc_observe_packet(&p, pkt, 1);
+    int32_t first[128 * 2], second[128 * 2];
+    plc_conceal(&p, 128, first);
+    plc_conceal(&p, 128, second);
+    int64_t end_first = llabs((long long)first[127 * 2]);
+    int64_t start_second = llabs((long long)second[0]);
+    CHECK_DOCUMENTED(start_second <= end_first,
+                "PLC concealment restarts a full-amplitude fade on consecutive packets");
+    CHECK(llabs((long long)second[127 * 2]) <= start_second);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -403,6 +587,24 @@ static void test_ringbuffer(void) {
     rb_reset(&rb);
     CHECK(rb_available_read_frames(&rb) == 0);
 
+    /* Full-buffer clamping and partial reads. */
+    CHECK(rb_write_interleaved(&rb, a, 8) == 8);
+    CHECK(rb_write_interleaved(&rb, a, 1) == 0);
+    CHECK(rb_available_write_frames(&rb) == 0);
+    CHECK(rb_read_interleaved(&rb, b, 5) == 5);
+    CHECK(rb_available_read_frames(&rb) == 3);
+    CHECK(rb_read_interleaved(&rb, b, 20) == 3);
+    CHECK(rb_available_read_frames(&rb) == 0);
+    CHECK(rb_available_write_frames(&rb) == 8);
+
+    /* Non-power-of-two capacities round up; empty reads are no-ops. */
+    RingBuffer rb2;
+    CHECK(rb_init(&rb2, 10, 1) == 0);
+    CHECK(rb2.frame_count == 16);
+    CHECK(rb_read_interleaved(&rb2, a, 4) == 0);
+    CHECK(rb_read(&rb2, (int32_t *const *)&a, 0) == 0);
+    rb_destroy(&rb2);
+
     rb_destroy(&rb);
     free(a);
     free(b);
@@ -445,10 +647,13 @@ static void test_drift_src(void) {
 
     /* Non-unity ratios steer the FIFO without underflow/crash. */
     drift_src_set_ratio(&s, 1.002);
+    size_t available_before = 0;
     for (int k = 0; k < 8; k++) {
         if (drift_src_avail(&s) < 512) drift_src_push(&s, in, 256);
+        available_before = drift_src_avail(&s);
         consumed = drift_src_process(&s, outp, 128, &produced);
-        CHECK(consumed <= drift_src_avail(&s) + consumed);
+        CHECK(consumed <= available_before);
+        CHECK(drift_src_avail(&s) == available_before - consumed);
         CHECK(produced <= 128);
     }
     drift_src_set_ratio(&s, 0.998);
@@ -460,6 +665,143 @@ static void test_drift_src(void) {
 
     drift_src_destroy(&s);
 }
+
+static void test_drift_src_fidelity(void) {
+    DriftSrc s;
+    drift_src_init(&s, 1);
+    CHECK(s.buf != NULL);
+
+    int32_t in[4096];
+    int32_t outbuf[512];
+    int32_t *outp[1] = {outbuf};
+    for (int i = 0; i < 4096; i++)
+        in[i] = (int32_t)(sin(2.0 * 3.141592653589793 * 1000.0 * i / 48000.0) * 1000000000.0);
+
+    /* At unity ratio the resampler is a pure integer delay. */
+    drift_src_set_ratio(&s, 1.0);
+    drift_src_push(&s, in, 2048);
+    size_t produced = 0;
+    size_t available_before = drift_src_avail(&s);
+    size_t consumed = drift_src_process(&s, outp, 512, &produced);
+    CHECK(produced == 512);
+    CHECK(consumed <= available_before);
+    CHECK(drift_src_avail(&s) == available_before - consumed);
+    int64_t err = 0;
+    for (int i = 10; i < 200; i++) {
+        int64_t d = (int64_t)outbuf[i] - (int64_t)in[i];
+        if (d < 0) d = -d;
+        if (d > err) err = d;
+    }
+    CHECK(err < 1000000); /* < 0.1 % of the 1e9 sine amplitude */
+    int64_t energy = 0;
+    for (int i = 0; i < 512; i++) energy += llabs((long long)outbuf[i]);
+    CHECK(energy > 0);
+
+    /* Non-unity ratios must keep producing bounded, non-silent audio. */
+    for (double ratio = 0.998; ratio <= 1.0021; ratio += 0.002) {
+        drift_src_set_ratio(&s, ratio);
+        if (drift_src_avail(&s) < 1024) drift_src_push(&s, in, 512);
+        produced = 0;
+        consumed = drift_src_process(&s, outp, 256, &produced);
+        CHECK(produced <= 256);
+        CHECK(consumed <= drift_src_avail(&s) + consumed);
+        energy = 0;
+        for (int i = 0; i < (int)produced; i++) energy += llabs((long long)outbuf[i]);
+        CHECK(produced == 0 || energy > 0);
+    }
+
+    /* Starvation must zero-fill, not replay stale samples, and reset. */
+    DriftSrc starved;
+    drift_src_init(&starved, 1);
+    memset(outbuf, 0x5A, sizeof(outbuf));
+    produced = 999;
+    CHECK(drift_src_process(&starved, outp, 128, &produced) == 0);
+    CHECK(produced == 0);
+    for (int i = 0; i < 128; i++) CHECK(outbuf[i] == 0);
+    drift_src_push(&starved, in, 512);
+    produced = 0;
+    CHECK(drift_src_process(&starved, outp, 128, &produced) == 128);
+    drift_src_reset(&starved);
+    CHECK(drift_src_avail(&starved) == 0);
+    drift_src_destroy(&starved);
+
+    /* Multi-channel SRC keeps both channels alive. */
+    DriftSrc multi;
+    drift_src_init(&multi, 2);
+    int32_t inter[2048];
+    for (int i = 0; i < 1024; i++) {
+        inter[2 * i]     = (int32_t)(sin(2.0 * 3.141592653589793 * 500.0 * i / 48000.0) * 1e8);
+        inter[2 * i + 1] = (int32_t)(sin(2.0 * 3.141592653589793 * 1500.0 * i / 48000.0) * 1e8);
+    }
+    int32_t multi_out_a[256], multi_out_b[256];
+    int32_t *multi_outp[2] = {multi_out_a, multi_out_b};
+    drift_src_push(&multi, inter, 1024);
+    produced = 0;
+    CHECK(drift_src_process(&multi, multi_outp, 128, &produced) == 128);
+    int64_t ea = 0, eb = 0;
+    for (int i = 0; i < 128; i++) {
+        ea += llabs((long long)multi_out_a[i]);
+        eb += llabs((long long)multi_out_b[i]);
+    }
+    CHECK(ea > 0 && eb > 0);
+    drift_src_destroy(&multi);
+
+    /* Non-unity ratios must remain waveform-correlated, not just non-silent. */
+    static const double ratios[] = {1.0002, 0.9998};
+    for (size_t ri = 0; ri < sizeof(ratios) / sizeof(ratios[0]); ri++) {
+        DriftSrc rs;
+        drift_src_init(&rs, 1);
+        drift_src_set_ratio(&rs, ratios[ri]);
+        drift_src_push(&rs, in, 4096);
+        produced = 0;
+        consumed = drift_src_process(&rs, outp, 512, &produced);
+        CHECK(produced == 512);
+        CHECK(consumed > 0);
+        double best = -1.0;
+        for (int lag = 0; lag <= 4; lag++) {
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int i = 100; i < 400; i++) {
+                double a = (double)in[i + lag];
+                double b = (double)outbuf[i];
+                dot += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            double c = dot / (sqrt(na * nb) + 1e-18);
+            if (c > best) best = c;
+        }
+        CHECK(best > 0.98);
+        drift_src_destroy(&rs);
+    }
+
+    drift_src_destroy(&s);
+}
+
+
+static void test_pcm_invalid(void) {
+    int32_t in[4] = {1, 2, 3, 4};
+    int32_t out[4] = {0};
+    uint8_t buf[16];
+    CHECK(pcm_pack_interleaved(in, 0, 1, 16, buf, sizeof(buf)) == 0);
+    CHECK(pcm_pack_interleaved(in, 256, 1, 16, buf, sizeof(buf)) == 0);
+    CHECK(pcm_pack_interleaved(in, 2, 0, 16, buf, sizeof(buf)) == 0);
+    CHECK(pcm_pack_interleaved(in, 2, 1, 16, buf, 3) == 0);
+    CHECK(pcm_unpack_interleaved(buf, 1, 2, 16, out, 4) == 0);
+    CHECK(pcm_unpack_interleaved(buf, 4, 0, 16, out, 4) == 0);
+    CHECK(pcm_unpack_interleaved(buf, 4, 2, 16, out, 0) == 0);
+    CHECK_DOCUMENTED(pcm_pack_interleaved(in, 2, 1, 0, buf, sizeof(buf)) == 0,
+                "invalid PCM bit depth 0 is silently treated as 32-bit");
+}
+
+static void test_plc_history(void) {
+    PlcState p;
+    int32_t out[64];
+    plc_init(&p, 2, 48000, 1);
+    memset(out, 0x7F, sizeof(out));
+    plc_conceal(&p, 32, out);
+    for (int i = 0; i < 64; i++) CHECK(out[i] == 0);
+}
+
 
 static void test_config_client_name(void) {
     {
@@ -487,14 +829,101 @@ static void test_config_client_name(void) {
     }
 }
 
+static int parse_config(char **argv, int argc) {
+    Config cfg;
+    return config_parse(&cfg, argc, argv);
+}
+
+static void test_config_validation(void) {
+    {
+        char *argv[] = {"ulllas", "send", NULL};
+        Config cfg;
+        CHECK(config_parse(&cfg, 2, argv) == 0);
+        CHECK(cfg.is_sender);
+        CHECK(cfg.in_channel_count == 2);
+        CHECK(cfg.sample_rate == 48000);
+        CHECK(cfg.bit_depth == 24);
+        CHECK(cfg.buffer_size == 128);
+        CHECK(cfg.jitter_packets == 2);
+    }
+    {
+        char *argv[] = {"ulllas", "recv", "--out-channels", "1,0", "--sample-rate", "44100",
+                        "--bit-depth", "16", "--buffer", "64", "--jitter", "8", "--fec", "16",
+                        "--plc", "--drift-comp", NULL};
+        Config cfg;
+        CHECK(config_parse(&cfg, 16, argv) == 0);
+        CHECK(!cfg.is_sender);
+        CHECK(cfg.out_channel_count == 2);
+        CHECK(cfg.out_channel_map[0] == 1 && cfg.out_channel_map[1] == 0);
+        CHECK(cfg.sample_rate == 44100);
+        CHECK(cfg.bit_depth == 16);
+        CHECK(cfg.buffer_size == 64);
+        CHECK(cfg.jitter_packets == 8);
+        CHECK(cfg.fec_group_size == 16);
+        CHECK(cfg.plc && cfg.drift_comp);
+    }
+    {
+        char *bad_bit[] = {"ulllas", "recv", "--bit-depth", "8", NULL};
+        char *bad_rate1[] = {"ulllas", "recv", "--sample-rate", "7999", NULL};
+        char *bad_rate2[] = {"ulllas", "recv", "--sample-rate", "384001", NULL};
+        char *bad_buf1[] = {"ulllas", "recv", "--buffer", "7", NULL};
+        char *bad_buf2[] = {"ulllas", "recv", "--buffer", "4097", NULL};
+        char *bad_jit1[] = {"ulllas", "recv", "--jitter", "0", NULL};
+        char *bad_jit2[] = {"ulllas", "recv", "--jitter", "9", NULL};
+        char *bad_fec1[] = {"ulllas", "recv", "--fec", "1", NULL};
+        char *bad_fec2[] = {"ulllas", "recv", "--fec", "17", NULL};
+        char *bad_opt[] = {"ulllas", "recv", "--no-such-option", NULL};
+        char *missing[] = {"ulllas", "recv", "--port", NULL};
+        CHECK(parse_config(bad_bit, 4) != 0);
+        CHECK(parse_config(bad_rate1, 4) != 0);
+        CHECK(parse_config(bad_rate2, 4) != 0);
+        CHECK(parse_config(bad_buf1, 4) != 0);
+        CHECK(parse_config(bad_buf2, 4) != 0);
+        CHECK(parse_config(bad_jit1, 4) != 0);
+        CHECK(parse_config(bad_jit2, 4) != 0);
+        CHECK(parse_config(bad_fec1, 4) != 0);
+        CHECK(parse_config(bad_fec2, 4) != 0);
+        CHECK(parse_config(bad_opt, 3) != 0);
+        CHECK(parse_config(missing, 3) != 0);
+    }
+    {
+        char *argv[] = {"ulllas", "send", "--target", "192.168.1.5:9000", NULL};
+        Config cfg;
+        CHECK(config_parse(&cfg, 4, argv) == 0);
+        CHECK(strcmp(cfg.target_addr, "192.168.1.5") == 0);
+    }
+    {
+        char *empty[] = {"ulllas", "recv", "--out-channels", "", NULL};
+        char *bad[] = {"ulllas", "recv", "--out-channels", "left,right", NULL};
+        Config cfg;
+        CHECK_DOCUMENTED(config_parse(&cfg, 4, empty) != 0,
+                    "empty channel list is silently replaced with defaults");
+        CHECK_DOCUMENTED(config_parse(&cfg, 4, bad) != 0,
+                    "non-numeric channel list is accepted as channel 0");
+    }
+    {
+        char *argv[] = {"ulllas", "recv", "--port", "70000", NULL};
+        Config cfg;
+        CHECK_DOCUMENTED(config_parse(&cfg, 4, argv) != 0,
+                    "--port above 65535 silently wraps to uint16_t");
+    }
+}
+
 int main(void) {
     test_config_client_name();
+    test_config_validation();
     test_header();
     test_pcm_roundtrip();
+    test_pcm_invalid();
     test_fec();
+    test_fec_reorder_and_flush();
+    test_fec_sequence_wrap();
+    test_fec_short_oversized();
     test_plc();
+    test_plc_history();
     test_ringbuffer();
     test_drift_src();
+    test_drift_src_fidelity();
 
     printf("unit tests: %d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

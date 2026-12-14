@@ -139,9 +139,17 @@ def analyze_buffer_telemetry(path: str | Path | None, rate: int) -> dict[str, An
     dr = np.abs(np.diff(ra)) if len(ra) > 1 else np.array([0.0])
     mi = np.flatnonzero(mask)
     end_idx = int(mi[-1]) if mi.size else settle_idx
+    buffer_drift_ppm = None
+    try:
+        if len(ta) > 20 and len(t[mask]) == len(ta):
+            slope = float(np.polyfit(t[mask], ta, 1)[0])
+            buffer_drift_ppm = slope / float(rate) * 1e6
+    except Exception:
+        buffer_drift_ppm = None
     return {
         "telemetry_available": True,
         "telemetry_rows": int(len(rows)),
+        "buffer_drift_ppm": buffer_drift_ppm,
         "active_end_s": active_end_t,
         "settle_s": settle_t,
         "target_frames": target,
@@ -392,7 +400,7 @@ def active_end_sample(x: np.ndarray, rate: int, threshold_dbfs: float = -60.0) -
 
 def _corr_lag(ref: np.ndarray, out: np.ndarray, coarse: int, rate: int,
               start_s: float = 0.5, win_s: float = 1.0,
-              margin_s: float = 0.05) -> tuple[int, float]:
+              margin_s: float = 0.05) -> tuple[float, float]:
     """Refine a coarse lag by normalized FFT cross-correlation."""
     ch = min(ref.shape[1], out.shape[1])
     win = max(64, int(win_s * rate))
@@ -419,19 +427,25 @@ def _corr_lag(ref: np.ndarray, out: np.ndarray, coarse: int, rate: int,
         corr = signal.fftconvolve(seg, r[::-1], mode="valid") / denom
         total += corr
     total /= max(1, ch)
-    a = np.abs(total)
+    # A single tone correlates again every period.  Pick the strongest
+    # positive peak: near-equal periodic aliases are a fraction of a percent
+    # lower, but choosing the one closest to the coarse onset lag can follow a
+    # polarity-flipped or wrong alias after a gap has shifted the true lag.
+    a = total
     peak = float(np.max(a))
-    # A single tone correlates again every period.  Near-equal peaks should
-    # resolve to the one closest to the coarse onset lag, otherwise the lag
-    # track jumps between adjacent periods and fabricates distortion.
-    candidates = np.flatnonzero(a >= peak * 0.995)
-    if candidates.size:
-        lags = lo + candidates - start
-        p = int(candidates[np.argmin(np.abs(lags - coarse))])
-    else:
-        p = int(np.argmax(a))
+    if peak <= 0.0:
+        return coarse, 0.0
+    p = int(np.argmax(a))
     quality = float(a[p])
-    lag = lo + p - start
+    # Parabolic sub-sample refinement.  Integer lag quantisation is fatal to
+    # the drift estimate: 200 ppm moves the lag only ~0.1 sample per 0.5 s.
+    delta = 0.0
+    if 0 < p < len(a) - 1:
+        y0, y1, y2 = float(a[p - 1]), float(a[p]), float(a[p + 1])
+        den = y0 - 2.0 * y1 + y2
+        if den < -1e-12:
+            delta = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))
+    lag = lo + p - start + delta
     return lag, quality
 
 
@@ -477,7 +491,7 @@ def find_global_lag(ref: np.ndarray, out: np.ndarray, rate: int) -> tuple[int, f
     coarse = onset_sample(out, rate) - onset_sample(ref, rate)
     lag, quality = _corr_lag(ref, out, coarse, rate, start_s=0.5, win_s=1.0,
                              margin_s=max(0.05, 0.02 + 0.01 * abs(coarse) / rate))
-    return lag, quality
+    return int(round(lag)), quality
 
 
 def lag_track(ref: np.ndarray, out: np.ndarray, coarse: int, rate: int,
@@ -514,18 +528,19 @@ def frac_shift(y: np.ndarray, start: float, n: int) -> np.ndarray:
 
 def segmental_snr_aligned(ref: np.ndarray, out: np.ndarray, rate: int,
                           lag_points: list[dict], block_s: float = 0.020,
-                          skip_s: float = 0.10) -> tuple[float, float, int, int]:
-    """Segmental SNR using a local lag per block.
+                          skip_s: float = 0.10) -> tuple[float, float, int, int, int, float]:
+    """Segmental SNR over every block in the aligned timeline.
 
-    A single underrun can shift everything after it by one packet.  That is a
-    gap, not permanent distortion; a global correlation would label the rest
-    of the stream as bad.  Here each block uses the nearest measured lag.
+    Blocks that cannot be aligned or correlate poorly are *included* with a
+    floor value instead of being dropped.  A median of surviving blocks makes
+    a stream with half its audio missing look perfect; the aligned fraction is
+    the number that describes coverage, and the caller must gate it.
     """
     block = max(8, int(block_s * rate))
     skip = int(skip_s * rate)
     n = min(ref.shape[0], out.shape[0])
     if n <= skip * 2 + block or not lag_points:
-        return -20.0, -20.0, 0, 0
+        return -20.0, -20.0, 0, 0, 0, 0.0
     ch = min(ref.shape[1], out.shape[1])
     ts = np.array([p["t_s"] for p in lag_points], dtype=np.float64)
     ls = np.array([p["lag"] for p in lag_points], dtype=np.float64)
@@ -538,6 +553,7 @@ def segmental_snr_aligned(ref: np.ndarray, out: np.ndarray, rate: int,
         ostart = start + lag
         if ostart < 0 or ostart + block > out.shape[0]:
             unaligned += 1
+            snrs.append(-20.0)
             start += block
             continue
         r = ref[start:start + block, :ch]
@@ -572,22 +588,29 @@ def segmental_snr_aligned(ref: np.ndarray, out: np.ndarray, rate: int,
         om = np.mean(o, axis=1)
         rp = float(np.mean(rm * rm))
         ep = float(np.mean((om - rm) ** 2))
-        # Very low correlation means this block was lost, not distorted.
+        # Very low correlation means this block was lost or replaced, not
+        # merely distorted.  Keep it in the denominator as a floor SNR.
         denom = math.sqrt(float(np.sum(rm * rm)) * float(np.sum(om * om))) + 1e-18
         corr = float(np.dot(rm, om)) / denom
         if corr < 0.5:
             unaligned += 1
+            snrs.append(-20.0)
             start += block
             continue
         if rp > 1e-10:
             snrs.append(float(np.clip(10.0 * math.log10(max(rp, 1e-20) / max(ep, 1e-20)),
                                       -20.0, 100.0)))
+        else:
+            snrs.append(-20.0)
         start += block
     if not snrs:
-        return -20.0, -20.0, 0, unaligned
+        return -20.0, -20.0, 0, 0, 0, 0.0
     snrs_a = np.array(snrs)
+    total = int(len(snrs_a))
+    aligned = total - unaligned
     return (float(np.median(snrs_a)), float(np.percentile(snrs_a, 10)),
-            int(np.count_nonzero(snrs_a < 15.0)), unaligned)
+            int(np.count_nonzero(snrs_a < 15.0)), unaligned, total,
+            float(aligned) / float(total) if total else 0.0)
 
 
 def segmental_snr(ref: np.ndarray, out: np.ndarray, rate: int,
@@ -615,19 +638,30 @@ def segmental_snr(ref: np.ndarray, out: np.ndarray, rate: int,
     return float(np.median(snr)), float(np.percentile(snr, 10)), bad
 
 
-def detect_dropouts(ref: np.ndarray, out: np.ndarray, rate: int) -> dict:
-    """Find intervals where the reference is active but output is silent."""
-    block = max(4, int(0.005 * rate))  # 5 ms
+def detect_dropouts(ref: np.ndarray, out: np.ndarray, rate: int,
+                    block_s: float = 0.001, edge_s: float = 0.020) -> dict:
+    """Find intervals where the reference is active but output is silent.
+
+    Uses 1 ms blocks so a single 128-frame underrun is visible.  The first and
+    last 20 ms are ignored because the test harness starts/stops the fake
+    device there; interior gaps are product behaviour.
+    """
+    block = max(1, int(block_s * rate))
     ch = min(ref.shape[1], out.shape[1])
-    rm = np.mean(ref[:, :ch], axis=1)
-    om = np.mean(out[:, :ch], axis=1)
-    br = block_rms(rm[:, None], block)[:, 0]
-    bo = block_rms(om[:, None], block)[:, 0]
-    n = min(len(br), len(bo))
-    br, bo = br[:n], bo[:n]
-    active = br > 10 ** (-45.0 / 20.0)
-    silent = bo < np.maximum(10 ** (-70.0 / 20.0), br * 10 ** (-40.0 / 20.0))
-    mask = active & silent
+    n_blocks = min((ref.shape[0] + block - 1) // block,
+                   (out.shape[0] + block - 1) // block)
+    mask = np.zeros(n_blocks, dtype=bool)
+    for c in range(ch):
+        br = block_rms(ref[:, c:c + 1], block)[:n_blocks, 0]
+        bo = block_rms(out[:, c:c + 1], block)[:n_blocks, 0]
+        active = br > 10 ** (-45.0 / 20.0)
+        silent = bo < np.maximum(10 ** (-70.0 / 20.0), br * 10 ** (-40.0 / 20.0))
+        mask |= active & silent
+    n = len(mask)
+    edge_blocks = max(1, int(edge_s * rate / block))
+    if n > 2 * edge_blocks + 1:
+        mask[:edge_blocks] = False
+        mask[n - edge_blocks:] = False
 
     events: list[dict] = []
     i = 0
@@ -638,11 +672,10 @@ def detect_dropouts(ref: np.ndarray, out: np.ndarray, rate: int) -> dict:
         j = i
         while j < n and mask[j]:
             j += 1
-        if j - i >= 2:
-            events.append({
-                "start_ms": i * block / rate * 1000.0,
-                "duration_ms": (j - i) * block / rate * 1000.0,
-            })
+        events.append({
+            "start_ms": i * block / rate * 1000.0,
+            "duration_ms": (j - i) * block / rate * 1000.0,
+        })
         i = j
 
     total = float(sum(e["duration_ms"] for e in events))
@@ -655,18 +688,31 @@ def detect_dropouts(ref: np.ndarray, out: np.ndarray, rate: int) -> dict:
     }
 
 
-def detect_zero_runs(out: np.ndarray, ref: np.ndarray, rate: int) -> dict:
-    """Runs of exact digital zeros longer than 1 ms while reference is active."""
+def detect_zero_runs(out: np.ndarray, ref: np.ndarray, rate: int,
+                     edge_s: float = 0.020) -> dict:
+    """Runs of exact digital zeros longer than 0.5 ms while reference is active.
+
+    Exact-zero output is the signature of an underrun-filled ring buffer.  The
+    first/last 20 ms are ignored so startup and the final drain do not fail a
+    clean run, but an interior short gap is still reported.
+    """
     block = max(1, int(0.001 * rate))
     ch = min(out.shape[1], ref.shape[1])
-    om = np.max(np.abs(out[:, :ch]), axis=1)
-    rm = np.max(np.abs(ref[:, :ch]), axis=1)
-    active = block_rms(rm[:, None], block)[:, 0] > 10 ** (-50.0 / 20.0)
-    zero = block_rms(om[:, None], block)[:, 0] == 0.0
-    mask = active & zero
+    n_blocks = min((ref.shape[0] + block - 1) // block,
+                   (out.shape[0] + block - 1) // block)
+    mask = np.zeros(n_blocks, dtype=bool)
+    for c in range(ch):
+        rm = np.abs(ref[:, c])
+        om = np.abs(out[:, c])
+        active = block_rms(rm[:, None], block)[:n_blocks, 0] > 10 ** (-50.0 / 20.0)
+        zero = block_rms(om[:, None], block)[:n_blocks, 0] == 0.0
+        mask |= active & zero
     n = len(mask)
-    total = 0
-    events = 0
+    edge_blocks = max(1, int(edge_s * rate / block))
+    if n > 2 * edge_blocks + 1:
+        mask[:edge_blocks] = False
+        mask[n - edge_blocks:] = False
+    events: list[dict] = []
     i = 0
     while i < n:
         if not mask[i]:
@@ -676,28 +722,76 @@ def detect_zero_runs(out: np.ndarray, ref: np.ndarray, rate: int) -> dict:
         while j < n and mask[j]:
             j += 1
         if j - i >= 1:
-            events += 1
-            total += (j - i) * block / rate * 1000.0
+            events.append({
+                "start_ms": i * block / rate * 1000.0,
+                "duration_ms": (j - i) * block / rate * 1000.0,
+            })
         i = j
-    return {"digital_silence_events": events, "digital_silence_total_ms": float(total)}
+    return {
+        "digital_silence_events": len(events),
+        "digital_silence_total_ms": float(sum(e["duration_ms"] for e in events)),
+        "digital_silence_runs": events[:200],
+    }
 
 
-def detect_clicks(error: np.ndarray, rate: int) -> dict:
-    """Broadband impulses in the error signal after alignment."""
+def _cluster_peak_count(peaks: np.ndarray, rate: int) -> int:
+    if peaks.size == 0:
+        return 0
+    gap = max(1, int(0.005 * rate))
+    count = 0
+    last = None
+    for p in np.sort(peaks):
+        if last is None or p - last > gap:
+            count += 1
+        last = p
+    return count
+
+
+def detect_clicks(error: np.ndarray, rate: int,
+                  silence: np.ndarray | None = None) -> dict:
+    """Broadband impulses in the error signal after alignment.
+
+    All impulses are counted in ``click_count``.  Impulses within 20 ms of an
+    exact-zero run are additionally reported as ``gap_edge_click_count`` and
+    as ``click_count_excluding_gaps`` so a PLC scenario can be judged without
+    penalising the fade edges that are itself the concealment mechanism.
+    """
     if error.size == 0:
-        return {"click_count": 0, "click_max_dbfs": -200.0}
+        return {"click_count": 0, "click_count_excluding_gaps": 0,
+                "gap_edge_click_count": 0, "click_max_dbfs": -200.0}
     nyq = rate / 2.0
     cutoff = min(6000.0, nyq * 0.8)
     if cutoff <= 0 or cutoff >= nyq:
-        return {"click_count": 0, "click_max_dbfs": -200.0}
+        return {"click_count": 0, "click_count_excluding_gaps": 0,
+                "gap_edge_click_count": 0, "click_max_dbfs": -200.0}
     try:
         sos = signal.butter(6, cutoff / nyq, btype="highpass", output="sos")
         hp = signal.sosfiltfilt(sos, error, axis=0)
     except Exception:
         hp = error
-    count = 0
+    # Ignore the high-pass filter's startup/flush transients; a real click in
+    # the first or last few milliseconds of the analyzed window is not useful
+    # for stream-quality grading.
+    edge = max(1, int(0.010 * rate))
+    slice_start = 0
+    slice_end = error.shape[0]
+    if hp.shape[0] > 2 * edge + 1:
+        hp = hp[edge:-edge]
+        slice_start = edge
+        slice_end = error.shape[0] - edge
+
+    exclude = None
+    if silence is not None and silence.shape[0] == error.shape[0]:
+        guard = max(1, int(0.020 * rate))
+        expanded = np.convolve(silence.astype(np.int32),
+                               np.ones(2 * guard + 1, dtype=np.int32),
+                               mode="same") > 0
+        exclude = expanded[slice_start:slice_end]
+
     peak = 0.0
     dist = max(1, int(0.002 * rate))
+    normal_peaks: list[np.ndarray] = []
+    gap_peaks: list[np.ndarray] = []
     for c in range(hp.shape[1]):
         a = np.abs(hp[:, c])
         med = float(np.median(a))
@@ -705,10 +799,29 @@ def detect_clicks(error: np.ndarray, rate: int) -> dict:
         floor = 10 ** (-80.0 / 20.0)
         threshold = max(floor, med + 10.0 * mad)
         peaks, props = signal.find_peaks(a, height=threshold, distance=dist)
-        count += int(len(peaks))
         if len(peaks):
             peak = max(peak, float(np.max(props["peak_heights"])))
-    return {"click_count": count, "click_max_dbfs": db(peak)}
+        if exclude is not None and peaks.size:
+            gap = peaks[exclude[peaks]]
+            normal = peaks[~exclude[peaks]]
+        else:
+            gap = np.array([], dtype=int)
+            normal = peaks
+        if normal.size:
+            normal_peaks.append(normal)
+        if gap.size:
+            gap_peaks.append(gap)
+
+    normal_count = _cluster_peak_count(
+        np.concatenate(normal_peaks) if normal_peaks else np.array([], dtype=int), rate)
+    gap_count = _cluster_peak_count(
+        np.concatenate(gap_peaks) if gap_peaks else np.array([], dtype=int), rate)
+    return {
+        "click_count": normal_count + gap_count,
+        "click_count_excluding_gaps": normal_count,
+        "gap_edge_click_count": gap_count,
+        "click_max_dbfs": db(peak),
+    }
 
 
 def estimate_thd(x: np.ndarray, freq: float, rate: int, harmonics: int = 8) -> tuple[float, float]:
@@ -766,17 +879,18 @@ def channel_swap_score(ref: np.ndarray, out: np.ndarray) -> Optional[bool]:
 
 
 def estimate_drift(ref: np.ndarray, out: np.ndarray, coarse: int, rate: int) -> tuple[Optional[float], list[dict]]:
-    """Estimate lag slope in ppm using windowed cross-correlation."""
-    win_s = 0.4
+    """Estimate lag slope in ppm using sub-sample windowed correlation."""
+    win_s = 1.0
     step_s = 0.5
     points: list[dict] = []
     start = 0.5
     duration = min(ref.shape[0], out.shape[0]) / rate
     while start + win_s < duration:
         lag, quality = _corr_lag(ref, out, coarse, rate, start_s=start,
-                                 win_s=win_s, margin_s=0.01)
+                                 win_s=win_s, margin_s=0.02)
         if quality > 0.35:
-            points.append({"t_s": start + win_s / 2.0, "lag": lag, "quality": quality})
+            points.append({"t_s": start + win_s / 2.0, "lag": float(lag),
+                           "quality": quality})
         start += step_s
     if len(points) < 3:
         return None, points[:100]
@@ -840,16 +954,32 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
             "median_seg_snr_db": -20.0,
             "dropout_total_ms": float(out.shape[0] / rate_ref * 1000.0),
             "click_count": 0,
-            "latency_ms": None,
+            "click_count_excluding_gaps": 0,
+            "gap_edge_click_count": 0,
+            "digital_silence_total_ms": float(out.shape[0] / rate_ref * 1000.0),
+            "output_duration_s": float(out.shape[0] / rate_ref),
+            "output_active_end_s": 0.0,
+            "active_ratio_raw": 0.0,
+            "aligned_segment_fraction": 0.0,
+            "total_segment_count": 0,
+            "alignment_latency_ms": None,
             "receiver_stats": read_json(stats_path),
             "netem_stats": read_json(proxy_path),
         })
         return result
 
     # The test backend keeps calling the audio callback after the sender
-    # stops.  Trim that trailing digital silence so it is not mistaken for a
-    # dropout; leading silence is handled by the alignment lag.
+    # stops.  Record how far real audio actually reaches before trimming the
+    # final drain.  The evaluator uses this to catch a stream that dies early;
+    # trimming is only for waveform comparison.
     active_end = active_end_sample(out, rate_ref)
+    result["output_duration_s"] = float(out.shape[0] / rate_ref)
+    result["output_active_end_s"] = float(active_end / rate_ref)
+    result["trailing_silence_s"] = float(max(0, out.shape[0] - active_end) / rate_ref)
+    raw_block = max(1, int(0.010 * rate_ref))
+    raw_blocks = block_rms(np.mean(out, axis=1)[:, None], raw_block)[:, 0]
+    result["active_ratio_raw"] = (float(np.mean(raw_blocks > 10 ** (-60.0 / 20.0)))
+                                  if raw_blocks.size else 0.0)
     if 0 < active_end < out.shape[0]:
         result["trailing_silence_trimmed_frames"] = int(result["output_frames"] - active_end)
         out = out[:active_end]
@@ -888,12 +1018,13 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
     snr_db = 10.0 * math.log10(max(sig_pow, 1e-20) / max(err_pow, 1e-20))
     track_local = [{"t_s": p["t_s"], "lag": p["lag"] - lag, "quality": p["quality"]}
                    for p in track]
-    seg_med, seg_p10, bad_blocks, unaligned_blocks = segmental_snr_aligned(
+    seg_med, seg_p10, bad_blocks, unaligned_blocks, total_blocks, aligned_fraction = segmental_snr_aligned(
         r, o, rate_ref, track_local)
 
     dropouts = detect_dropouts(r, o, rate_ref)
     zeros = detect_zero_runs(o, r, rate_ref)
-    clicks = detect_clicks(err, rate_ref)
+    silence = np.max(np.abs(oc), axis=1) == 0.0 if oc.size else None
+    clicks = detect_clicks(err, rate_ref, silence)
     drift_ppm, drift_points = estimate_drift(ref, out, lag, rate_ref)
     swap = channel_swap_score(rc, oc)
     if swap is not None:
@@ -904,7 +1035,7 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
         # The harness starts the receiver before the sender so the first
         # packets are not missed.  Subtract that deliberate launch offset so
         # the reported latency describes the audio path, not the test rig.
-        "latency_ms": (lag / rate_ref - latency_offset_s) * 1000.0,
+        "alignment_latency_ms": (lag / rate_ref - latency_offset_s) * 1000.0,
         "latency_offset_s": float(latency_offset_s),
         "gains": [float(g) for g in gains],
         "gain_db": [db(abs(float(g))) for g in gains],
@@ -913,6 +1044,8 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
         "p10_seg_snr_db": float(seg_p10),
         "bad_segment_count": int(bad_blocks),
         "unaligned_segment_count": int(unaligned_blocks),
+        "total_segment_count": int(total_blocks),
+        "aligned_segment_fraction": float(aligned_fraction),
         "drift_ppm": drift_ppm,
         "drift_points": drift_points,
         "peak_dbfs": db(float(np.max(np.abs(o)))),
@@ -944,6 +1077,10 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
         result["thd_n_percent"] = None
 
     result["buffer_telemetry"] = analyze_buffer_telemetry(telemetry_path, rate_ref)
+    buffer_drift = result["buffer_telemetry"].get("buffer_drift_ppm")
+    if buffer_drift is not None:
+        result["buffer_drift_ppm"] = float(buffer_drift)
+        result["drift_ppm"] = float(buffer_drift)
     result["pitch"] = analyze_pitch(out, rate_ref, tones)
     result["marker_latency"] = analyze_marker_latency(marker_events_path, telemetry_path,
                                                        out, rate_ref)
@@ -986,13 +1123,21 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
 
 def grade(r: dict[str, Any]) -> str:
     snr = r.get("median_seg_snr_db", -20.0)
+    p10 = r.get("p10_seg_snr_db", -20.0)
     dropout = r.get("dropout_total_ms", 1e9)
     clicks = r.get("click_count", 1e9)
-    if dropout < 20 and clicks <= 1 and snr >= 60:
+    zeros = r.get("digital_silence_total_ms", 1e9)
+    aligned = r.get("aligned_segment_fraction", 0.0)
+    clip = r.get("clipping_pct", 100.0)
+    swap = r.get("channel_swap")
+    if (dropout <= 2 and clicks == 0 and snr >= 80 and p10 >= 50
+            and zeros <= 2 and aligned >= 0.99 and clip < 0.01 and not swap):
         return "A"
-    if dropout < 100 and clicks <= 5 and snr >= 40:
+    if (dropout < 50 and clicks <= 2 and snr >= 55 and p10 >= 30
+            and zeros < 20 and aligned >= 0.95 and not swap):
         return "B"
-    if dropout < 250 and clicks <= 25 and snr >= 25:
+    if (dropout < 200 and clicks <= 10 and snr >= 30 and p10 >= 15
+            and aligned >= 0.85 and not swap):
         return "C"
     if dropout < 1000 and snr >= 15:
         return "D"
@@ -1016,10 +1161,14 @@ def summary(result: dict[str, Any]) -> str:
     lines = [
         f"grade={result.get('grade')}  snr={fmt(result.get('snr_db'), 1)} dB  "
         f"segSNR={fmt(result.get('median_seg_snr_db'), 1)} dB  "
+        f"p10={fmt(result.get('p10_seg_snr_db'), 1)} dB  "
+        f"aligned={fmt(result.get('aligned_segment_fraction'), 3)}  "
         f"dropout={fmt(result.get('dropout_total_ms'), 1)} ms  "
-        f"clicks={fmt(result.get('click_count'))}  "
+        f"zeros={fmt(result.get('digital_silence_total_ms'), 1)} ms  "
+        f"clicks={fmt(result.get('click_count'))}"
+        f"(gap-edge {fmt(result.get('gap_edge_click_count'))})  "
         f"THD+N={fmt(result.get('thd_n_percent'), 3)}%  "
-        f"latency={fmt(result.get('latency_ms'), 1)} ms  "
+        f"alignment={fmt(result.get('alignment_latency_ms'), 1)} ms  "
         f"drift={fmt(result.get('drift_ppm'), 1)} ppm",
     ]
     if result.get("receiver_stats"):
@@ -1059,13 +1208,17 @@ def markdown(result: dict[str, Any], title: str = "Audio quality") -> str:
         ("SNR (dB)", result.get("snr_db")),
         ("Median segmental SNR (dB)", result.get("median_seg_snr_db")),
         ("P10 segmental SNR (dB)", result.get("p10_seg_snr_db")),
+        ("Aligned block fraction", result.get("aligned_segment_fraction")),
+        ("Output active end (s)", result.get("output_active_end_s")),
         ("THD+N (%)", result.get("thd_n_percent")),
         ("Dropout total (ms)", result.get("dropout_total_ms")),
         ("Dropout events", result.get("dropout_count")),
         ("Digital silence (ms)", result.get("digital_silence_total_ms")),
         ("Clicks", result.get("click_count")),
+        ("Gap-edge clicks", result.get("gap_edge_click_count")),
+        ("Clicks excluding gaps", result.get("click_count_excluding_gaps")),
         ("Max click (dBFS)", result.get("click_max_dbfs")),
-        ("Latency (ms)", result.get("latency_ms")),
+        ("Alignment offset (ms)", result.get("alignment_latency_ms")),
         ("Drift (ppm)", result.get("drift_ppm")),
         ("Peak (dBFS)", result.get("peak_dbfs")),
         ("RMS (dBFS)", result.get("rms_dbfs")),

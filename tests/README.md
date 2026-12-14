@@ -46,33 +46,59 @@ cmake --build build --target ulllas_test ulllas_unit
 python3 tests/tools/run_suite.py --quick --out tests/out/latest
 ```
 
-The runner prints a PASS/FAIL line per scenario and writes:
+The oracle self-tests prove that the analyzer is sensitive to known defects:
+
+```bash
+python -m unittest discover -s tests/tools -p "test_*.py" -v
+```
+
+They mutate a clean capture (early death, 48/96/128/480/960-frame gaps,
+one-channel dropout, one-channel attenuation, channel swap, gain change, DC
+offset, marker loss, delayed output, wrong restart segment, dead proxy
+recovery) and assert that `evaluate()` rejects each mutation.  The netem contract tests
+check loss accounting, `preserve_order`, blackout and silent profiles.
+
+The runner prints one PASS line per scenario and writes:
 
 - `tests/out/latest/report.md` — human/agent-readable table
-- `tests/out/latest/results.json` — all metrics, receiver counters, netem counters
+- `tests/out/latest/results.json` — all metrics, gate class, receiver counters, netem counters
 - `<scenario>/received.wav` — receiver output
 - `<scenario>/capture.png` — waveform/error/spectrogram plot
 - `<scenario>/receiver.log`, `sender.log`, `proxy.log`, `receiver_stats.json`
 
-`--quick` is the CI-friendly matrix (~8 scenarios). `--full` adds formats,
-buffer/jitter sizes, clock-drift directions, marker latency, multi-receiver
-fan-out, buffer soak diagnostics, more network profiles and restart tests.
-`--repeat N` repeats the matrix for stress runs. `--no-plots` skips PNG
-generation for faster headless runs (the JSON/report metrics are unchanged).
+A scenario is `PASS` only when its gate class passes.  Nothing is excluded or
+downgraded: a confirmed product defect fails the scenario, the job and the
+run.  Failed scenarios are also written to `<out>/FINDINGS.md` for the local
+findings ledger.  `results.json` carries a `gate` field per scenario (`strict`,
+`smoke`, `diagnostic`, `control`, `expected`, `sensitivity` or `harness`) plus
+`strict_total`/`strict_passed`.
+
+`--quick` is the deterministic CI matrix (5 clean-quality scenarios) using a larger 2048-frame/jitter-8 safety buffer because hosted runners cannot schedule the tight 2.7 ms callback cadence reliably.  The full Linux matrix uses the tight default 128-frame/jitter-2 settings for the strict quality gate.
+`--full` adds formats, buffer/jitter sizes, clock-drift directions, marker
+latency, multi-receiver fan-out, buffer soak diagnostics, more network
+profiles and restart tests.  `--repeat N` repeats the matrix for stress runs.
+`--no-plots` skips PNG generation for faster headless runs (the JSON/report
+metrics are unchanged).
 
 Notable full-matrix groups:
 
-- `latency_clean_markers` / `latency_wifi_markers`: click-marker latency
-  distribution through the real audio pipeline.
-- `drift_comp_tx_*`, `drift_comp_rx_*`: independent sender/receiver clock
-  errors in both directions, with pitch/buffer telemetry.
-- `buffer_soak_tx_plus_100`: 30 s strict buffer-stability gate.
-- `buffer_soak_jitter`: 30 s diagnostic under loss + drift; reports the exact
-  empty-after-settle events without failing the matrix.
-- `buffer_soak_jitter4`: same load with `--jitter 4`, strict gate.
-- `multi_clean_3`, `multi_mixed_loss_3`, `multi_recovery_3`,
-  `multi_sender_restart_3`: one sender feeding three independent receivers,
-  including receiver and sender crash/restart recovery.
+- `clean_*`, `clean_multitone_24`, `clean_sweep_24`, `clean_noise_bw_24`: strict clean gates on tone, multi-tone, sweep and band-limited-noise probes.
+- `clean_4ch`, `clean_44k1`, `clean_96k`, `clean_float64`, `clean_wav16/24/32`: channel count, sample-rate and input-format coverage.
+- `clean_4ch_reversed_map`: simulated non-sequential `--out-channels` mapping; `format_mismatch`: bit-depth mismatch must not decode silently.
+- `clean_drift_comp_0ppm`: 0 ppm drift-comp control; currently fails on real SRC distortion.
+- `drift_measure_tx_plus_500ppm`: validates the buffer-slope drift estimator against a known clock error.
+- `drift_comp_tx/rx_*`, `drift_comp_*_1500ppm`, `drift_comp_pitch_*`: independent sender/receiver clock errors in both directions; quality/pitch/buffer failures are real test failures.
+- `drift_no_comp_tx_minus_1500ppm`: a sensitivity control; the suite requires the uncompensated stream to actually degrade.
+- `buffer_soak_0ppm`: 0 ppm drift-comp buffer gate.
+- `buffer_soak_tx_plus_100`, `buffer_soak_tx_minus_1500ppm`, `buffer_soak_jitter4`: buffer-stability and fidelity gates.
+- `buffer_soak_jitter`: diagnostic load; reports empty/underrun events without failing.
+- `latency_clean_markers` / `latency_wifi_markers`: marker latency distribution with 20/40 ms gates.
+- `wifi_plc`, `wifi_no_plc`, `wifi_fec4`, `wifi_fec8`, `lossy_nofec`: feature and control pairs; FEC must show recoveries and PLC must beat the no-PLC control on silence.
+- `reorder_no_features`: the non-FEC reorder path.
+- `sender_restart_early`: restart below the receiver's sequence heuristic threshold.
+- `multi_clean_3`, `multi_mixed_loss_3`, `multi_recovery_3`, `multi_sender_restart_3`: one sender feeding three independent receivers, with per-receiver quality and marker-latency gates.
+- `proxy_crash`, `receiver_restart`: recovery must remain active through the end of the capture, not just produce one early segment; proxy restart must produce second-proxy stats and a second segment.
+- `receiver_restart_forced_error`: forces the restarted receiver to fail and checks that the harness reports it rather than falling back.
 
 ## Why a userspace network emulator?
 
@@ -92,10 +118,12 @@ Notable full-matrix groups:
 | `silent` | drops everything |
 
 It works identically on Windows, Linux and macOS and needs no administrator
-rights (unlike `tc netem` or WinDivert).  It logs received/sent/dropped/
-duplicated/reordered/corrupted/truncated counts and the dropped sequence
-numbers to `proxy.json`, so a test failure can be correlated with the exact
-network event.
+rights (unlike `tc netem` or WinDivert).  Loss/latency profiles such as `wifi`
+and `lossy` preserve packet order; only the profiles explicitly meant to test
+reordering (`reorder`, `bad_wifi`, `chaos`) can change it.  The proxy logs
+received/sent/dropped/duplicated/reordered/corrupted/truncated counts and the
+dropped sequence numbers to `proxy.json`, so a test failure can be correlated
+with the exact network event.
 
 Process kills simulate crashes/restarts: the suite can hard-kill and restart
 the sender, receiver or proxy mid-stream.  A real power loss/OS shutdown is
@@ -107,32 +135,41 @@ profiles.
 
 `analyze_audio.py` compares the receiver WAV with the known sender probe:
 
+- output active end and duration coverage (a stream that dies early cannot look healthy)
 - marker-based end-to-end audio roundtrip latency (sender capture callback to
   receiver playback callback; min/median/p95/max/std over many clicks)
-- clock drift (windowed cross-correlation plus sender/receiver rate estimates)
+- clock drift (sub-sample windowed cross-correlation plus sender/receiver rate
+  estimates)
 - pitch deviation in cents over time (to see buffer automation bending pitch)
 - high-rate buffer telemetry: ring fill, SRC FIFO, target, ratio, underruns,
   first empty event after settling, and its before/after buffer context
-- global SNR and per-block segmental SNR, with local lag tracking so a single
-  dropout does not make the rest of the stream look distorted
+- global SNR and per-block segmental SNR with coverage: low-correlation blocks
+  are included as floor values, and the aligned fraction is reported/gated
+- p10 and median segmental SNR; `bad_segment_count` and `unaligned_segment_count`
 - THD / THD+N for tone probes
-- dropout events and total/max duration
-- exact digital-silence runs (PLC gaps)
-- click/glitch count and peak level (broadband error impulses)
-- clipping, peak/RMS level, DC offset, channel-swap detection
+- dropout events at 1 ms resolution and total/max duration
+- exact digital-silence runs (PLC gaps), including the run locations
+- click/glitch events and peak level; total clicks and gap-edge clicks are
+  reported separately
+- clipping, peak/RMS level, DC offset, per-channel gain and channel-swap detection
 - `best_tail_match`: waveform match after an outage/restart, independent of
   the absolute timeline
 - receiver counters (lost/recovered/dups/reorders/underruns) and netem counters
 - a letter grade (A–F) and PASS/FAIL reasons
 
-Grades are a convenience; the JSON contains the raw numbers.  A clean capture
-at 24/32-bit should be bit-exact after alignment (SNR > 100 dB, zero
-dropouts/clicks).  16-bit is limited by quantization noise (~78 dB segmental
-SNR in the default probe).
+Grades are a convenience; the JSON contains the raw numbers.  Clean scenarios
+are gated on coverage, aligned fraction, median/p10 segmental SNR, zero
+interior dropouts/digital silence, zero clicks, gain, clipping and no channel
+swap.  A clean 24/32-bit capture should be effectively bit-exact after
+alignment; 16-bit is limited by quantization noise.  Impaired scenarios have
+separate, explicit thresholds; stress/diagnostic/control scenarios are not
+counted as fidelity passes.
 
-Clock-drift scenarios (`expect=drift`) pass on survival/no-dropout criteria and
-still report the measured SNR/grade; the slow drift-control loop is allowed to
-show fidelity limits without making the whole matrix flaky.
+Clock-drift/quality scenarios are gated on measured SNR, p10, pitch, buffer
+minimum/p5, empty events, underruns and SRC ratio movement.  A 0 ppm control
+(`clean_drift_comp_0ppm`) must stay clean; a real-drift control with
+compensation disabled must actually degrade.  Failures are never suppressed;
+the local `FINDINGS.md` ledger explains them, but they still fail the run.
 
 ## Multiple receivers
 
@@ -168,10 +205,16 @@ buffer trim; it does not reserve extra playback buffers.  The report includes:
 - `buffer_soak_jitter`: a diagnostic run that intentionally keeps `--jitter 2`
   under 2 % loss and receiver clock drift.  It reports buffer empty events but
   does not fail the matrix.
-- `buffer_soak_jitter4`: the same run with `--jitter 4`, also diagnostic.
-  This shows whether extra jitter headroom removes the empty events without
-  turning an OS scheduling hiccup into a flaky matrix failure.  The strict
-  regression gate is `buffer_soak_tx_plus_100` (clean path, no packet loss).
+- `buffer_soak_jitter4`: the same run with `--jitter 4`, now a strict buffer
+  gate (quality failures are reported).
+- `drift_no_comp_tx_minus_1500ppm`: sensitivity control; it fails the run if
+  the configured drift does not actually produce degradation.
+- `clean_drift_comp_0ppm`: a 0 ppm control; a correct drift-comp path should
+  be transparent.
+
+The drift suite uses 1500 ppm for 10 s (or 200 ppm for 10 s in the legacy
+cases); 200 ppm for 10 s is only 2 ms of accumulated error and is below the
+5.33 ms jitter target, so it is a survival test, not a proof of drift handling.
 
 After changing the buffer/drift code, rerun a scenario into a new directory and
 compare before/after:
@@ -208,16 +251,23 @@ Two layers:
 
    It sends malformed headers, truncated payloads, random lengths, huge
    sequence jumps, duplicates, parity flags and mutated packets at a configurable
-   rate.  The receiver must survive, exit cleanly and write stats.
+   rate.  After the fuzz phase it sends a fresh valid group and verifies that
+   `packets_rx` increases; a receiver that survives garbage but has wedged its
+   protocol state still fails.
 
 `run_suite.py --fuzz` runs the black-box fuzzer after the scenario matrix.
 
 ## Testing on other operating systems without a second PC
 
-- **Linux/macOS in CI**: `.github/workflows/tests.yml` builds and runs the same
-  unit + quick E2E suite on `windows-latest`, `ubuntu-22.04` and `macos-15`.
-  This catches portability, compiler and platform-socket differences.  The
-  Linux job also builds ASAN/UBSAN test binaries and runs libFuzzer.
+- **Linux/macOS in CI**: `.github/workflows/tests.yml` builds and runs the
+  unit + quick E2E suite on `windows-latest`, `ubuntu-22.04` and `macos-15`,
+  runs the oracle/backend/netem self-tests, and runs the full strict matrix on
+  Linux.  Product defects fail the run; they are not excluded from the CI gate.
+  The fuzz job also builds ASAN/UBSAN test binaries and runs libFuzzer.  The headless backend paces callbacks from wall-clock
+  deadlines; on macOS it uses `mach_wait_until()` plus a QoS class because
+  hosted runners coalesce short `nanosleep()` intervals.  The report's
+  "Backend timing" line shows late and busy callback times if a runner is
+  overloaded.
 - **Local Linux**: install a WSL2 distro (or Docker Desktop) and run the Linux
   commands there.  No project copy is needed; use the checkout from Windows.
 - **Local macOS**: not virtualisable here; use the CI macOS job or a Mac.
@@ -250,12 +300,13 @@ These are only read when `ulllas_test` is built with `ULLLAS_TEST_BACKEND`
 | `ULLLAS_TEST_STATS_JSONL` | periodic JSONL counters path |
 | `ULLLAS_TEST_VERBOSE` | print one summary line at finish |
 
-## What the suite has already caught
+## What the suite has caught / what it now proves
 
-The first runs found and drove fixes for several real defects:
+The suite has driven fixes for several real defects:
 
 - a one-packet WiFi reorder was mistaken for a sender restart, resetting the
-  whole ring buffer and destroying audio;
+  whole ring buffer and destroying audio (`reorder_no_features` now exercises
+  the non-FEC path);
 - FEC data sequence numbers skip parity packets, so the non-FEC gap filler was
   inserting a bogus PLC block after every FEC group;
 - FEC flushed as soon as parity arrived, so parity overtaking the last data
@@ -264,13 +315,17 @@ The first runs found and drove fixes for several real defects:
 - a hostile huge sequence jump could make the receiver loop for hours;
 - Windows `WSAEMSGSIZE`/`WSAECONNRESET` on UDP receive killed the receiver;
 - the drift SRC controller measured only the ring buffer (not its own FIFO),
-  bent the pitch, and starved the converter; FEC also under-primed the ring;
-- with `--jitter 2`, 2 % loss + receiver clock drift + a short scheduler stall
-  emptied the ring three times and bent pitch by up to ~15 cents; the same
-  30 s run with `--jitter 4` had zero empty events and <1 cent pitch.
+  bent the pitch, and starved the converter; FEC also under-primed the ring.
 
-Known limitations the report still exposes (marked `stress`, not failures):
-packet reordering without FEC still drops late packets, and `--drift-comp`
+The strengthened gates now also prove that a stream cannot die early, a
+short zero gap or one-channel dropout cannot pass clean, FEC must actually
+recover packets, PLC must reduce silence relative to its control, feature
+pairs are compared, and drift controls must actually degrade.  Confirmed
+product failures are recorded in the local, gitignored `FINDINGS.md` and also
+fail the run.
+
+Documented limitations (marked `stress`/`control`, not fidelity passes):
+packet reordering without FEC can drop late packets, and `--drift-comp`
 combined with FEC plus heavy bursts is fragile.  Real ASIO/CoreAudio/JACK
 devices still need a hardware smoke test.
 

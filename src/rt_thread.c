@@ -10,6 +10,7 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
 #include <mach/mach_time.h>
@@ -36,14 +37,18 @@ int rt_raise_thread_priority(void) {
     }
     return 0;
 #elif defined(__APPLE__)
+    /* QoS works without privileges and remains in effect even when the
+     * kernel accepts the real-time policy but a virtualized runner cannot
+     * honour it. */
+    int qos_ok = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0;
     /* THREAD_TIME_CONSTRAINT_POLICY is the real-time class. We size the
      * period for a typical 128-sample buffer at 48 kHz (~2.67 ms) - it
      * just needs to be in the right ballpark, the kernel scales. */
     struct thread_time_constraint_policy policy;
     mach_timebase_info_data_t            tb;
     if (mach_timebase_info(&tb) != KERN_SUCCESS) {
-        rt_log_warn_once("rt: mach_timebase_info failed");
-        return -1;
+        if (!qos_ok) rt_log_warn_once("rt: mach_timebase_info failed");
+        return qos_ok ? 0 : -1;
     }
     /* ns -> abs */
     double ns_to_abs   = (double)tb.denom / (double)tb.numer;
@@ -53,8 +58,10 @@ int rt_raise_thread_priority(void) {
     policy.preemptible = 1;
     if (thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&policy,
                           THREAD_TIME_CONSTRAINT_POLICY_COUNT) != KERN_SUCCESS) {
-        rt_log_warn_once("rt: thread_policy_set failed (continuing at default)");
-        return -1;
+        if (!qos_ok) {
+            rt_log_warn_once("rt: thread_policy_set failed (continuing at default)");
+            return -1;
+        }
     }
     return 0;
 #else

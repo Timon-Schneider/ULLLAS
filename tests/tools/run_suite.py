@@ -41,7 +41,7 @@ sys.path.insert(0, str(HERE))
 
 PLOTS = True
 
-from analyze_audio import analyze, jsonable, load_wav, summary  # noqa: E402
+from analyze_audio import analyze, jsonable, load_wav, read_json, summary  # noqa: E402
 from gen_signals import write_probe  # noqa: E402
 
 
@@ -52,6 +52,8 @@ class Scenario:
     duration: float = 6.0
     channels: int = 2
     bit_depth: int = 24
+    rx_bit_depth: int = 0
+    sample_rate: int = 48000
     buffer: int = 128
     jitter: int = 2
     plc: bool = False
@@ -60,64 +62,134 @@ class Scenario:
     tx_clock_ppm: float = 0.0
     rx_clock_ppm: float = 0.0
     marker_every_ms: float = 0.0
+    probe: str = "tones"
+    input_dtype: str = "float32"
     receivers: int = 1
     receiver_profiles: list[str] = field(default_factory=list)
+    out_map: list[int] = field(default_factory=list)
+    force_second_receiver_fail: bool = False
     receiver_kill_index: Optional[int] = None
     sender_kill_at: Optional[float] = None
     receiver_kill_at: Optional[float] = None
     proxy_kill_at: Optional[float] = None
     expect: str = "clean"
     thresholds: dict[str, float] = field(default_factory=dict)
+    known_issue: str = ""
 
 
-def quick_scenarios() -> list[Scenario]:
+def clean_quality_scenarios(buffer_size: int, jitter_packets: int) -> list[Scenario]:
     return [
-        Scenario("clean_24", "clean", duration=6, expect="clean"),
-        Scenario("clean_16", "clean", duration=6, bit_depth=16, expect="clean"),
-        Scenario("wifi_plc", "wifi", duration=8, plc=True, expect="impaired"),
-        Scenario("wifi_fec4", "lossy", duration=8, fec=4, expect="impaired"),
-        Scenario("bursty_stress", "bursty", duration=10, plc=True, fec=4,
-                 expect="stress"),
-        Scenario("blackout", "blackout", duration=12, expect="outage"),
-        Scenario("chaos", "chaos", duration=14, plc=True, fec=4,
-                 expect="outage"),
-        Scenario("sender_restart", "clean", duration=12, sender_kill_at=3.0,
-                 expect="restart"),
+        Scenario("clean_24", "clean", duration=6, buffer=buffer_size,
+                 jitter=jitter_packets, expect="clean"),
+        Scenario("clean_16", "clean", duration=6, bit_depth=16,
+                 buffer=buffer_size, jitter=jitter_packets, expect="clean"),
+        Scenario("clean_multitone_24", "clean", duration=6, probe="multitone",
+                 buffer=buffer_size, jitter=jitter_packets, expect="clean"),
+        Scenario("clean_sweep_24", "clean", duration=6, probe="sweep",
+                 buffer=buffer_size, jitter=jitter_packets, expect="clean"),
+        Scenario("clean_4ch", "clean", duration=5, channels=4,
+                 buffer=buffer_size, jitter=jitter_packets, expect="clean"),
     ]
 
 
+def quick_scenarios() -> list[Scenario]:
+    # Cross-platform smoke: hosted runners cannot schedule the tight 2.7 ms
+    # callback cadence reliably, so use a larger safety buffer.  The full
+    # Linux matrix below uses the tight default for the strict quality gate.
+    return clean_quality_scenarios(2048, 8)
+
 def full_scenarios() -> list[Scenario]:
-    s = list(quick_scenarios())
+    s = clean_quality_scenarios(128, 2)
     s += [
         Scenario("clean_mono_24", "clean", duration=5, channels=1),
         Scenario("clean_32", "clean", duration=5, bit_depth=32),
         Scenario("clean_buffer_256", "clean", duration=5, buffer=256),
         Scenario("clean_jitter_4", "clean", duration=5, jitter=4),
+        Scenario("clean_noise_bw_24", "clean", duration=6, probe="noise_bw"),
+        Scenario("clean_44k1", "clean", duration=5, sample_rate=44100),
+        Scenario("clean_96k", "clean", duration=5, sample_rate=96000,
+                 buffer=256, jitter=8),
+        Scenario("clean_float64", "clean", duration=5, input_dtype="float64"),
+        Scenario("clean_wav16", "clean", duration=5, input_dtype="int16"),
+        Scenario("clean_wav24", "clean", duration=5, input_dtype="int24"),
+        Scenario("clean_wav32", "clean", duration=5, input_dtype="int32"),
+        Scenario("clean_4ch_reversed_map", "clean", duration=5, channels=4,
+                 out_map=[3, 2, 1, 0]),
+        Scenario("format_mismatch", "clean", duration=5, bit_depth=24,
+                 rx_bit_depth=16, expect="format_mismatch",
+                 known_issue="receiver does not reject header/config bit-depth mismatch"),
+
+        Scenario("clean_drift_comp_0ppm", "clean", duration=6,
+                 probe="multitone", drift_comp=True, expect="clean",
+                 known_issue="drift-comp/SRC degrades a clean 0 ppm stream"),
         Scenario("drift_tx_plus_200ppm", "clean", duration=10, tx_clock_ppm=200,
                  drift_comp=False, expect="impaired"),
         Scenario("drift_comp_tx_plus_200ppm", "clean", duration=10,
-                 tx_clock_ppm=200, drift_comp=True, expect="drift"),
+                 tx_clock_ppm=200, drift_comp=True, expect="drift",
+                 known_issue="drift-comp quality is below the clean audio standard"),
         Scenario("drift_comp_tx_minus_200ppm", "clean", duration=10,
-                 tx_clock_ppm=-200, drift_comp=True, expect="drift"),
+                 tx_clock_ppm=-200, drift_comp=True, expect="drift",
+                 known_issue="drift-comp quality is below the clean audio standard"),
         Scenario("drift_comp_rx_plus_200ppm", "clean", duration=10,
-                 rx_clock_ppm=200, drift_comp=True, expect="drift"),
+                 rx_clock_ppm=200, drift_comp=True, expect="drift",
+                 known_issue="drift-comp quality is below the clean audio standard"),
         Scenario("drift_comp_rx_minus_200ppm", "clean", duration=10,
-                 rx_clock_ppm=-200, drift_comp=True, expect="drift"),
+                 rx_clock_ppm=-200, drift_comp=True, expect="drift",
+                 known_issue="drift-comp quality is below the clean audio standard"),
+        Scenario("drift_comp_tx_minus_1500ppm", "clean", duration=10,
+                 probe="multitone", tx_clock_ppm=-1500, drift_comp=True,
+                 expect="drift", known_issue="drift-comp quality/control under real drift"),
+        Scenario("drift_comp_tx_plus_1500ppm", "clean", duration=10,
+                 probe="multitone", tx_clock_ppm=1500, drift_comp=True,
+                 expect="drift", known_issue="drift-comp quality/control under real drift"),
+        Scenario("drift_comp_rx_plus_1500ppm", "clean", duration=10,
+                 probe="multitone", rx_clock_ppm=1500, drift_comp=True,
+                 expect="drift", known_issue="drift-comp quality/control under real drift"),
+        Scenario("drift_comp_rx_minus_1500ppm", "clean", duration=10,
+                 probe="multitone", rx_clock_ppm=-1500, drift_comp=True,
+                 expect="drift", known_issue="drift-comp quality/control under real drift"),
+        Scenario("drift_comp_pitch_tx_minus_1500ppm", "clean", duration=10,
+                 tx_clock_ppm=-1500, drift_comp=True, expect="drift_pitch",
+                 known_issue="drift-comp pitch bend under real drift"),
+        Scenario("drift_measure_tx_plus_500ppm", "clean", duration=10,
+                 probe="noise_bw", tx_clock_ppm=500, expect="drift_measure"),
+        Scenario("drift_no_comp_tx_minus_1500ppm", "clean", duration=10,
+                 probe="multitone", tx_clock_ppm=-1500, expect="degradation"),
+        Scenario("buffer_soak_0ppm", "clean", duration=30,
+                 probe="multitone", drift_comp=True, expect="buffer",
+                 known_issue="drift-comp/SRC degrades a clean 0 ppm stream"),
         Scenario("buffer_soak_tx_plus_100", "clean", duration=30,
-                 tx_clock_ppm=100, drift_comp=True, expect="buffer"),
+                 tx_clock_ppm=100, drift_comp=True, expect="buffer",
+                 known_issue="buffer/SNR drift quality"),
+        Scenario("buffer_soak_tx_minus_1500ppm", "clean", duration=30,
+                 probe="multitone", tx_clock_ppm=-1500, drift_comp=True,
+                 expect="buffer", known_issue="buffer/SNR drift quality"),
         Scenario("buffer_soak_jitter", "lossy", duration=30,
                  rx_clock_ppm=-100, drift_comp=True, expect="diagnose"),
         Scenario("buffer_soak_jitter4", "lossy", duration=30, jitter=4,
-                 rx_clock_ppm=-100, drift_comp=True, expect="diagnose"),
+                 rx_clock_ppm=-100, drift_comp=True, expect="buffer",
+                 known_issue="buffer/SNR quality under loss + jitter 4"),
         Scenario("latency_clean_markers", "clean", duration=10,
-                 marker_every_ms=500, expect="latency"),
+                 marker_every_ms=500, expect="latency",
+                 thresholds={"max_latency_median": 20.0,
+                             "max_latency_p95": 40.0}),
         Scenario("latency_wifi_markers", "wifi", duration=10,
-                 marker_every_ms=500, expect="latency"),
+                 marker_every_ms=500, expect="latency",
+                 thresholds={"max_latency_median": 20.0,
+                             "max_latency_p95": 40.0}),
         Scenario("lan", "lan", duration=6, expect="clean"),
-        Scenario("wifi_no_plc", "wifi", duration=8, expect="impaired"),
-        Scenario("wifi_fec8", "lossy", duration=8, fec=8, expect="impaired"),
+        Scenario("wifi_no_plc", "wifi", duration=8, probe="noise_bw", expect="control"),
+        Scenario("lossy_nofec", "lossy", duration=8, probe="noise_bw", expect="control"),
+        Scenario("wifi_fec8", "lossy", duration=8, fec=8, probe="noise_bw", expect="fec"),
+        Scenario("reorder_no_features", "reorder", duration=10, probe="noise_bw",
+                 expect="reorder",
+                 known_issue="non-FEC reordering drops late packets (documented limitation)"),
+        Scenario("sender_restart_early", "clean", duration=8,
+                 sender_kill_at=1.0, expect="restart",
+                 thresholds={"max_restart_dropout_ms": 1000.0},
+                 known_issue="sender restart before seq>1024 is treated as reorder"),
         Scenario("congested", "congested", duration=10, plc=True, fec=4,
-                 expect="impaired"),
+                 probe="noise_bw", expect="impaired"),
         Scenario("cutoff", "cutoff", duration=12, plc=True, expect="outage"),
         Scenario("chaos_no_features", "chaos", duration=14, expect="outage"),
         Scenario("burst_stress", "bad_wifi", duration=10, plc=True, fec=4,
@@ -125,24 +197,27 @@ def full_scenarios() -> list[Scenario]:
         Scenario("chaos_drift", "chaos", duration=14, plc=True, fec=4,
                  drift_comp=True, expect="stress"),
         Scenario("reorder_fec8", "reorder_mild", duration=10, jitter=8,
-                 plc=True, fec=8, expect="impaired"),
+                 plc=True, fec=8, probe="noise_bw", expect="impaired"),
         Scenario("reorder_stress", "reorder", duration=10, plc=True, fec=4,
                  expect="stress"),
         Scenario("random_cutoffs", "random_cutoff", duration=16, plc=True, fec=4,
                  expect="stress"),
         Scenario("multi_clean_3", "clean", duration=8, receivers=3,
-                 marker_every_ms=500, expect="multi"),
+                 jitter=8, marker_every_ms=500, expect="multi"),
         Scenario("multi_mixed_loss_3", "clean", duration=10, receivers=3,
                  receiver_profiles=["clean", "lossy", "wifi"], plc=True,
-                 fec=4, expect="multi"),
+                 fec=4, jitter=8, probe="noise_bw", expect="multi"),
         Scenario("multi_recovery_3", "clean", duration=12, receivers=3,
-                 receiver_kill_index=1, receiver_kill_at=3.0,
+                 receiver_kill_index=1, receiver_kill_at=3.0, jitter=8,
                  expect="multi_recovery"),
         Scenario("multi_sender_restart_3", "clean", duration=12, receivers=3,
-                 sender_kill_at=3.0, expect="multi_sender_recovery"),
+                 sender_kill_at=3.0, jitter=8, expect="multi_sender_recovery"),
         Scenario("silent_network", "silent", duration=5, expect="silent"),
         Scenario("receiver_restart", "clean", duration=12, receiver_kill_at=3.0,
                  expect="restart"),
+        Scenario("receiver_restart_forced_error", "clean", duration=8,
+                 receiver_kill_at=2.0, force_second_receiver_fail=True,
+                 expect="restart_failure"),
         Scenario("proxy_crash", "clean", duration=12, proxy_kill_at=3.0,
                  expect="restart"),
     ]
@@ -166,7 +241,7 @@ def build_targets(build_dir: Path, targets: list[str]) -> None:
 
 def configure_and_build(build_dir: Path) -> None:
     cmd = ["cmake", "-S", str(ROOT), "-B", str(build_dir),
-           "-DULLLAS_BUILD_TESTS=ON"]
+           "-DULLLAS_BUILD_TESTS=ON", "-DCMAKE_BUILD_TYPE=Release"]
     if os.name == "nt" and not (build_dir / "CMakeCache.txt").exists() and shutil.which("mingw32-make"):
         cmd[1:1] = ["-G", "MinGW Makefiles"]
     print("+ " + " ".join(cmd), flush=True)
@@ -338,10 +413,28 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
 
     recv_wav = case_dir / "received.wav"
     ref_used = ref
-    if sc.channels != 2:
+    tones_used = tones
+    # A scenario may need a different probe, sample rate, channel count or
+    # input sample format.  The shared reference only covers the common
+    # 48 kHz/stereo/tone case.
+    custom_ref = (sc.sample_rate != 48000 or sc.channels != 2
+                  or sc.probe != "tones" or sc.input_dtype != "float32")
+    if custom_ref:
         ref_used = case_dir / "reference.wav"
-        meta = write_probe(ref_used, "tones", 48000, max(sc.duration + 4, 12), sc.channels)
-        tones = meta["tones"]
+        meta = write_probe(ref_used, sc.probe, sc.sample_rate,
+                           max(sc.duration + 4, 12), sc.channels,
+                           sc.input_dtype)
+        tones_used = meta["tones"] if sc.probe == "tones" else None
+
+    analysis_ref = ref_used
+    if sc.out_map:
+        rate, ref_data = load_wav(ref_used)
+        if len(sc.out_map) != sc.channels or sorted(sc.out_map) != list(range(sc.channels)):
+            raise ValueError(f"invalid out_map {sc.out_map} for {sc.channels} channels")
+        analysis_ref = case_dir / "reference_mapped.wav"
+        wavfile.write(analysis_ref, rate, ref_data[:, sc.out_map].astype(np.float32))
+        if tones_used:
+            tones_used = [tones_used[i] for i in sc.out_map]
 
     common = {
         "ULLLAS_TEST_WAV_IN": str(ref_used),
@@ -352,11 +445,13 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
         "ULLLAS_TEST_VERBOSE": "1",
         "ULLLAS_TEST_SEED": "1234",
     }
+    if sc.out_map:
+        common["ULLLAS_TEST_OUT_MAP"] = ",".join(str(x) for x in sc.out_map)
     # High-rate telemetry is only needed for diagnostics.  Avoid adding file
     # writes to the callback path on ordinary quick scenarios, especially on
     # slower hosted macOS runners.
     if (sc.drift_comp or sc.marker_every_ms > 0
-            or sc.expect in ("drift", "buffer", "diagnose")):
+            or sc.expect in ("drift", "drift_pitch", "drift_measure", "buffer", "diagnose", "degradation")):
         common["ULLLAS_TEST_TELEMETRY"] = str(case_dir / "receiver_telemetry.jsonl")
     env_rx = dict(os.environ, **common)
     env_rx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 4.5:.3f}"
@@ -375,13 +470,14 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
 
     rx_cmd = [str(bin_path), "recv", "--backend", "null", "--unicast",
               "--bind", "127.0.0.1", "--port", str(rx_port),
-              "--out-channels", channel_list(sc.channels),
-              "--sample-rate", "48000", "--bit-depth", str(sc.bit_depth),
+              "--out-channels", channel_list(sc.channels) if not sc.out_map else ",".join(str(x) for x in sc.out_map),
+              "--sample-rate", str(sc.sample_rate),
+              "--bit-depth", str(sc.rx_bit_depth or sc.bit_depth),
               "--buffer", str(sc.buffer), "--jitter", str(sc.jitter)]
     tx_cmd = [str(bin_path), "send", "--backend", "null", "--unicast",
               "--target", "127.0.0.1", "--port", str(proxy_port),
               "--in-channels", channel_list(sc.channels),
-              "--sample-rate", "48000", "--bit-depth", str(sc.bit_depth),
+              "--sample-rate", str(sc.sample_rate), "--bit-depth", str(sc.bit_depth),
               "--buffer", str(sc.buffer)]
     if sc.plc:
         rx_cmd.append("--plc")
@@ -408,6 +504,7 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     rx = tx = proxy = None
     second_tx = None
     second_rx = None
+    second_proxy = None
     t0 = time.perf_counter()
     tx_launch_offset = 0.0
     failures: list[str] = []
@@ -449,11 +546,16 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                 env_rx2.pop("ULLLAS_TEST_TELEMETRY", None)
             env_rx2["ULLLAS_TEST_AUDIO_STATS"] = str(case_dir / "receiver_audio_2.json")
             env_rx2["ULLLAS_TEST_READY"] = str(case_dir / "receiver_2.ready")
+            if sc.force_second_receiver_fail:
+                # Deliberately make the restarted receiver fail initialisation.
+                env_rx2["ULLLAS_TEST_WAV_OUT"] = str(
+                    case_dir / "nonexistent_directory" / "out.wav")
             env_rx2["ULLLAS_TEST_DURATION"] = f"{max(2.0, sc.duration - sc.receiver_kill_at + 3.5):.3f}"
             # The proxy still forwards to the original port; rebinding the
             # receiver to the same port is the realistic recovery path.
             second_rx = start_proc(rx_cmd, env_rx2, case_dir / "receiver_2.log")
-            wait_for_path(case_dir / "receiver_2.ready")
+            if not wait_for_path(case_dir / "receiver_2.ready"):
+                failures.append("restarted receiver did not become ready")
 
         if sc.proxy_kill_at is not None:
             time.sleep(sc.proxy_kill_at)
@@ -465,8 +567,9 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             proxy2_cmd[proxy2_cmd.index("--duration") + 1] = f"{max(2.0, sc.duration - sc.proxy_kill_at + 4.0):.3f}"
             proxy2_cmd[proxy2_cmd.index("--stats-json") + 1] = str(case_dir / "proxy_2.json")
             proxy2_cmd[proxy2_cmd.index("--stats-jsonl") + 1] = str(case_dir / "proxy_2.jsonl")
-            proxy = start_proc(proxy2_cmd, dict(os.environ, PYTHONUNBUFFERED="1"),
-                               case_dir / "proxy_2.log")
+            second_proxy = start_proc(proxy2_cmd, dict(os.environ, PYTHONUNBUFFERED="1"),
+                                      case_dir / "proxy_2.log")
+            proxy = second_proxy
 
         # Let the processes hit their own duration timers.
         hard_deadline = t0 + sc.duration + 12.0
@@ -477,11 +580,15 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
         else:
             rc_tx = 0
         if second_tx:
-            wait_proc(second_tx, left(), "sender2")
+            rc_tx2 = wait_proc(second_tx, left(), "sender2")
+        else:
+            rc_tx2 = 0
         if proxy:
             wait_proc(proxy, left(), "proxy")
         if second_rx:
-            wait_proc(second_rx, left(), "receiver2")
+            rc_rx2 = wait_proc(second_rx, left(), "receiver2")
+        else:
+            rc_rx2 = 0
         if rx:
             rc_rx = wait_proc(rx, left(), "receiver")
         else:
@@ -490,8 +597,12 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
 
         if rc_rx != 0 and sc.receiver_kill_at is None:
             failures.append(f"receiver exited {rc_rx}")
+        if sc.receiver_kill_at is not None and rc_rx2 != 0:
+            failures.append(f"restarted receiver exited {rc_rx2}")
         if rc_tx != 0 and sc.sender_kill_at is None:
             failures.append(f"sender exited {rc_tx}")
+        if sc.sender_kill_at is not None and rc_tx2 != 0:
+            failures.append(f"restarted sender exited {rc_tx2}")
         if not recv_wav.exists():
             failures.append("receiver produced no WAV")
 
@@ -501,7 +612,7 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             failures.append("receiver produced no stats JSON")
         if recv_wav.exists() and recv_wav.stat().st_size > 44:
             try:
-                metrics = analyze(ref_used, recv_wav, tones=tones,
+                metrics = analyze(analysis_ref, recv_wav, tones=tones_used,
                                   stats_path=stats_path if stats_path.exists() else None,
                                   proxy_path=proxy_stats if proxy_stats.exists() else None,
                                   plot=(case_dir / "capture.png") if PLOTS else None,
@@ -516,11 +627,39 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             metrics = {"ok": False, "grade": "F", "error": "no usable receiver WAV"}
 
         metrics["scenario"] = asdict(sc)
+        metrics["gate"] = gate_class(sc)
         metrics["elapsed_s"] = elapsed
+        metrics["tx_launch_offset_s"] = tx_launch_offset
         metrics["tail_rms_dbfs"] = tail_rms_dbfs(recv_wav) if recv_wav.exists() else -200.0
+        if not metrics.get("netem_stats"):
+            n = read_json(proxy_stats)
+            if n:
+                metrics["netem_stats"] = n
+        if sc.proxy_kill_at is not None:
+            p2 = read_json(case_dir / "proxy_2.json")
+            if p2:
+                metrics["proxy_2_stats"] = p2
+
+        # Sender statistics are part of the contract: the receiver cannot be
+        # blamed for packets the sender failed to emit.
+        s1 = read_json(case_dir / "sender_stats.json")
+        s2 = read_json(case_dir / "sender_stats_2.json")
+        if s1:
+            metrics["sender_stats"] = s1
+        if s2:
+            metrics["sender_stats_2"] = s2
+        if s1 or s2:
+            agg = {}
+            for src in (s1, s2):
+                if not src:
+                    continue
+                for key in ("frames_tx", "packets_tx", "send_errors",
+                            "fec_parity_tx"):
+                    agg[key] = agg.get(key, 0) + int(src.get(key, 0) or 0)
+            metrics["sender_aggregate"] = agg
         if (case_dir / "received_2.wav").exists():
             try:
-                m2 = analyze(ref_used, case_dir / "received_2.wav", tones=tones,
+                m2 = analyze(analysis_ref, case_dir / "received_2.wav", tones=tones_used,
                              stats_path=case_dir / "receiver_stats_2.json"
                              if (case_dir / "receiver_stats_2.json").exists() else None,
                              proxy_path=case_dir / "proxy_2.json"
@@ -536,29 +675,34 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
         if sc.expect in ("outage", "restart"):
             restart = sc.sender_kill_at is not None
             if recv_wav.exists():
-                metrics["segments"] = segment_metrics(recv_wav, ref_used, tones, case_dir,
+                metrics["segments"] = segment_metrics(recv_wav, analysis_ref, tones_used, case_dir,
                                                       restart=restart)
             if metrics.get("second_capture") and (case_dir / "received_2.wav").exists():
                 metrics["second_capture"]["segments"] = segment_metrics(
-                    case_dir / "received_2.wav", ref_used, tones, case_dir,
+                    case_dir / "received_2.wav", analysis_ref, tones_used, case_dir,
                     restart=restart)
 
         passed, reasons = evaluate(sc, metrics, failures)
         metrics["passed"] = passed
         metrics["failure_reasons"] = reasons
-        if reasons:
+        if not passed:
             print("  FAIL: " + "; ".join(reasons), flush=True)
-        else:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::error::{sc.name}: {'; '.join(reasons)}", flush=True)
+        elif show_quality_grade(sc):
             print(f"  PASS grade={metrics.get('grade')} "
                   f"segSNR={metrics.get('median_seg_snr_db', 0):.1f}dB "
                   f"dropout={metrics.get('dropout_total_ms', 0):.1f}ms "
                   f"clicks={metrics.get('click_count', 0)}", flush=True)
+        else:
+            print("  PASS", flush=True)
         return metrics
     finally:
         close_proc(second_rx)
         close_proc(rx)
         close_proc(second_tx)
         close_proc(tx)
+        close_proc(second_proxy)
         close_proc(proxy)
 
 
@@ -578,10 +722,15 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     proxy_ports = [free_port() for _ in range(n)]
     fanout_port = free_port()
     ref_used = ref
-    if sc.channels != 2:
+    tones_used = tones
+    custom_ref = (sc.sample_rate != 48000 or sc.channels != 2
+                  or sc.probe != "tones" or sc.input_dtype != "float32")
+    if custom_ref:
         ref_used = case_dir / "reference.wav"
-        meta = write_probe(ref_used, "tones", 48000, max(sc.duration + 4, 12), sc.channels)
-        tones = meta["tones"]
+        meta = write_probe(ref_used, sc.probe, sc.sample_rate,
+                           max(sc.duration + 4, 12), sc.channels,
+                           sc.input_dtype)
+        tones_used = meta["tones"] if sc.probe == "tones" else None
 
     rx_procs: list[Optional[subprocess.Popen]] = [None] * n
     proxy_procs: list[Optional[subprocess.Popen]] = [None] * n
@@ -602,7 +751,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                     "ULLLAS_TEST_READY": str(case_dir / f"receiver_{idx}.ready"),
                     "ULLLAS_TEST_RX_CLOCK_PPM": f"{sc.rx_clock_ppm:.3f}"})
         if (sc.drift_comp or sc.marker_every_ms > 0
-                or sc.expect in ("drift", "buffer", "diagnose")):
+                or sc.expect in ("drift", "drift_pitch", "drift_measure", "buffer", "diagnose", "degradation")):
             env["ULLLAS_TEST_TELEMETRY"] = str(case_dir / f"receiver_{idx}.telemetry.jsonl")
         env["ULLLAS_TEST_WAV_OUT"] = str(case_dir / f"received_{idx}.wav")
         env["ULLLAS_TEST_STATS"] = str(case_dir / f"receiver_{idx}.stats.json")
@@ -613,7 +762,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             cmd = [str(bin_path), "recv", "--backend", "null", "--unicast",
                    "--bind", "127.0.0.1", "--port", str(rx_ports[i]),
                    "--out-channels", channel_list(sc.channels),
-                   "--sample-rate", "48000", "--bit-depth", str(sc.bit_depth),
+                   "--sample-rate", str(sc.sample_rate), "--bit-depth", str(sc.bit_depth),
                    "--buffer", str(sc.buffer), "--jitter", str(sc.jitter)]
             if sc.plc: cmd.append("--plc")
             if sc.fec:
@@ -662,7 +811,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
         tx_cmd = [str(bin_path), "send", "--backend", "null", "--unicast",
                   "--target", "127.0.0.1", "--port", str(fanout_port),
                   "--in-channels", channel_list(sc.channels),
-                  "--sample-rate", "48000", "--bit-depth", str(sc.bit_depth),
+                  "--sample-rate", str(sc.sample_rate), "--bit-depth", str(sc.bit_depth),
                   "--buffer", str(sc.buffer)]
         if sc.fec:
             tx_cmd += ["--fec", str(sc.fec)]
@@ -698,25 +847,47 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             cmd = [str(bin_path), "recv", "--backend", "null", "--unicast",
                    "--bind", "127.0.0.1", "--port", str(rx_ports[idx]),
                    "--out-channels", channel_list(sc.channels),
-                   "--sample-rate", "48000", "--bit-depth", str(sc.bit_depth),
+                   "--sample-rate", str(sc.sample_rate), "--bit-depth", str(sc.bit_depth),
                    "--buffer", str(sc.buffer), "--jitter", str(sc.jitter)]
             if sc.plc: cmd.append("--plc")
             if sc.fec: cmd += ["--fec", str(sc.fec)]
             if sc.drift_comp: cmd.append("--drift-comp")
             restart_rx = start_proc(cmd, env2, case_dir / f"receiver_{idx}_restart.log")
-            wait_for_path(case_dir / f"receiver_{idx}_restart.ready")
+            if not wait_for_path(case_dir / f"receiver_{idx}_restart.ready"):
+                failures.append(f"receiver {idx} did not become ready after restart")
 
         deadline = t0 + sc.duration + 12.0
         def left() -> float:
             return max(2.0, deadline - time.perf_counter())
-        if sender: wait_proc(sender, left(), "sender")
-        if sender2: wait_proc(sender2, left(), "sender2")
-        if restart_rx: wait_proc(restart_rx, left(), "restart receiver")
-        for p in rx_procs:
-            if p: wait_proc(p, left(), f"receiver {rx_procs.index(p)}")
+        if sender:
+            rc = wait_proc(sender, left(), "sender")
+            if rc != 0 and sc.sender_kill_at is None:
+                failures.append(f"sender exited {rc}")
+        if sender2:
+            rc = wait_proc(sender2, left(), "sender2")
+            if rc != 0:
+                failures.append(f"restarted sender exited {rc}")
+        if restart_rx:
+            rc_restart = wait_proc(restart_rx, left(), "restart receiver")
+            if rc_restart != 0:
+                failures.append(f"restarted receiver exited {rc_restart}")
+        for i, p in enumerate(rx_procs):
+            if p:
+                rc = wait_proc(p, left(), f"receiver {i}")
+                if rc != 0 and not (i == sc.receiver_kill_index and sc.receiver_kill_at is not None):
+                    failures.append(f"receiver {i} exited {rc}")
         for p in proxy_procs:
             if p: wait_proc(p, left(), "proxy")
         if fanout: wait_proc(fanout, left(), "fanout")
+
+        s1 = read_json(case_dir / "sender_stats.json")
+        s2 = read_json(case_dir / "sender2_stats.json")
+        sender_agg: dict[str, Any] = {}
+        for src in (s1, s2):
+            if not src:
+                continue
+            for key in ("frames_tx", "packets_tx", "send_errors", "fec_parity_tx"):
+                sender_agg[key] = sender_agg.get(key, 0) + int(src.get(key, 0) or 0)
 
         receiver_results = []
         for i in range(n):
@@ -734,7 +905,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                                else f"receiver_{i}.telemetry.jsonl")
             meta = case_dir / f"receiver_{i}.audio.json"
             try:
-                m = analyze(ref_used, outp, tones=tones,
+                m = analyze(ref_used, outp, tones=tones_used,
                             stats_path=stats if stats.exists() else None,
                             proxy_path=case_dir / f"proxy_{i}.json"
                             if (case_dir / f"proxy_{i}.json").exists() else None,
@@ -750,41 +921,107 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             m["receiver_index"] = i
             m["receiver_profile"] = profiles[i]
             m["restarted"] = i == sc.receiver_kill_index
+            m["_is_second_capture"] = bool(m["restarted"])
+            m["sender_aggregate"] = sender_agg
             m["tail_rms_dbfs"] = tail_rms_dbfs(outp) if outp.exists() else -200.0
             receiver_results.append(m)
 
         reasons = list(failures)
+        marker_expected = max(1, int(sc.duration * 1000.0 / max(1.0, sc.marker_every_ms))) \
+            if sc.marker_every_ms > 0 else 0
+        if sc.sender_kill_at is not None:
+            for i, m in enumerate(receiver_results):
+                outp = case_dir / (f"received_{i}_restart.wav"
+                                   if i == sc.receiver_kill_index and
+                                   (case_dir / f"received_{i}_restart.wav").exists()
+                                   else f"received_{i}.wav")
+                if outp.exists():
+                    m["segments"] = segment_metrics(outp, ref_used, tones_used,
+                                                    case_dir, restart=True)
         for i, m in enumerate(receiver_results):
-            if not m.get("ok") and sc.expect not in ("multi_recovery",
-                                                      "multi_sender_recovery"):
+            before = len(reasons)
+            _common_checks(sc, m, reasons)
+            if sc.sender_kill_at is not None:
+                segs = [s for s in m.get("segments", [])
+                        if not s.get("error") and s.get("duration_s", 0) >= 0.30]
+                usable = [s for s in segs
+                          if float(s.get("median_seg_snr_db", -20) or -20) >= 40.0]
+                if len(segs) < 2:
+                    reasons.append(f"receiver {i} restart did not produce two segments")
+                if segs and not usable:
+                    reasons.append(f"receiver {i} post-restart segments below 40 dB segSNR")
+                if segs and float(segs[-1].get("median_seg_snr_db", -20) or -20) < 40.0:
+                    reasons.append(f"receiver {i} final restart segment below 40 dB segSNR")
+                quality = None
+            elif m.get("restarted"):
+                if m.get("best_tail_match", 0.0) < 0.80:
+                    reasons.append(f"restarted receiver {i} waveform match "
+                                   f"{m.get('best_tail_match', 0):.2f} < 0.80")
+                quality = dict(min_seg=20.0, min_p10=5.0, min_snr=8.0,
+                               max_drop=100.0, max_clicks=200,
+                               max_zeros=100.0, min_aligned=0.85)
+            elif profiles[i] == "clean":
+                quality = dict(min_seg=60.0, min_p10=40.0, min_snr=35.0,
+                               max_drop=10.0, max_clicks=10**9,
+                               max_zeros=10.0, min_aligned=0.95)
+            else:
+                quality = dict(min_seg=20.0, min_p10=5.0, min_snr=8.0,
+                               max_drop=100.0, max_clicks=200,
+                               max_zeros=100.0, min_aligned=0.85)
+            if quality is not None:
+                _quality_checks(sc, m, reasons, quality["min_seg"], quality["min_p10"],
+                                quality["min_snr"], quality["max_drop"],
+                                quality["max_clicks"], quality["max_zeros"],
+                                min_aligned=quality["min_aligned"])
+            if int(m.get("output_active_end_s", 0) or 0) < (
+                    max(1.0, sc.duration - sc.receiver_kill_at - 0.5)
+                    if m.get("restarted") and sc.receiver_kill_at is not None
+                    else max(1.0, sc.duration - 0.25)):
+                reasons.append(f"receiver {i} audio stopped at "
+                               f"{m.get('output_active_end_s', 0):.2f}s")
+            if marker_expected:
+                ml = m.get("marker_latency") or {}
+                if not ml.get("marker_latency_available"):
+                    reasons.append(f"receiver {i} produced no marker latency")
+                else:
+                    if ml.get("marker_count", 0) < max(5, int(0.8 * marker_expected)):
+                        reasons.append(f"receiver {i} measured only {ml.get('marker_count')} markers")
+                    if ml.get("latency_median_ms", 1e9) > 30.0:
+                        reasons.append(f"receiver {i} marker median "
+                                       f"{ml.get('latency_median_ms'):.1f} ms > 30 ms")
+                    if ml.get("latency_p95_ms", 1e9) > 60.0:
+                        reasons.append(f"receiver {i} marker p95 "
+                                       f"{ml.get('latency_p95_ms'):.1f} ms > 60 ms")
+            if len(reasons) == before and not m.get("ok") and sc.sender_kill_at is None:
                 reasons.append(f"receiver {i} grade {m.get('grade')}")
-            if m.get("tail_rms_dbfs", -200) < -50:
-                reasons.append(f"receiver {i} lost audio")
-            if m.get("marker_latency", {}).get("marker_latency_available"):
-                pass
         if sc.expect == "multi_recovery":
             killed = [m for m in receiver_results if m.get("restarted")]
             if (not killed or killed[0].get("tail_rms_dbfs", -200) < -50
                     or killed[0].get("best_tail_match", 0.0) < 0.80):
                 reasons.append("restarted receiver did not recover")
-            for i, m in enumerate(receiver_results):
-                if i != sc.receiver_kill_index and not m.get("ok"):
-                    reasons.append(f"unrestarted receiver {i} was affected")
         if sc.expect == "multi_sender_recovery":
             for i, m in enumerate(receiver_results):
                 if m.get("best_tail_match", 0.0) < 0.80:
                     reasons.append(f"receiver {i} did not recover after sender restart")
                 if m.get("tail_rms_dbfs", -200) < -50:
                     reasons.append(f"receiver {i} lost audio after sender restart")
+        for i, m in enumerate(receiver_results):
+            branch = Scenario(**{**asdict(sc), "profile": profiles[i]})
+            _netem_checks(branch, m, reasons)
         # Aggregate table values.
         grades = [m for m in receiver_results if m.get("ok")]
+        grade_order = {"A": 0, "B": 1, "C": 2, "D": 3, "F": 4}
+        worst_grade = max((m.get("grade", "F") for m in receiver_results),
+                          key=lambda g: grade_order.get(g, 5), default="F")
         agg = {
             "scenario": asdict(sc),
+            "gate": gate_class(sc),
             "multi": True,
             "receiver_results": receiver_results,
-            "grade": min((m.get("grade", "F") for m in receiver_results), default="F"),
+            "grade": worst_grade,
             "median_seg_snr_db": min((m.get("median_seg_snr_db", -20) for m in grades), default=-20),
             "dropout_total_ms": max((m.get("dropout_total_ms", 0) for m in receiver_results), default=0),
+            "digital_silence_total_ms": max((m.get("digital_silence_total_ms", 0) for m in receiver_results), default=0),
             "click_count": sum(int(m.get("click_count", 0)) for m in receiver_results),
             "latency_ms": sum(float(m.get("marker_latency", {}).get("latency_median_ms", 0) or 0)
                               for m in receiver_results) / max(1, len(receiver_results)),
@@ -806,8 +1043,12 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             "failure_reasons": reasons,
             "elapsed_s": time.perf_counter() - t0,
         }
-        print(f"  {'PASS' if agg['passed'] else 'FAIL'} receivers={n} "
-              f"grades={[m.get('grade') for m in receiver_results]}", flush=True)
+        if agg["passed"]:
+            print(f"  PASS receivers={n}", flush=True)
+        else:
+            print(f"  FAIL: {'; '.join(reasons)}", flush=True)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::error::{sc.name}: {'; '.join(reasons)}", flush=True)
         return agg
     finally:
         close_proc(restart_rx)
@@ -818,49 +1059,260 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
         close_proc(sender)
 
 
+def _sender_stats(m: dict[str, Any]) -> dict[str, Any]:
+    return m.get("sender_aggregate") or m.get("sender_stats") or {}
+
+
+def _coverage_floor(sc: Scenario, m: dict[str, Any]) -> float:
+    if sc.receiver_kill_at is not None and m is not None and m.get("_is_second_capture"):
+        return max(1.0, sc.duration - sc.receiver_kill_at - 0.5)
+    return max(1.0, sc.duration - 0.25)
+
+
+def _common_checks(sc: Scenario, m: dict[str, Any], reasons: list[str]) -> None:
+    if sc.expect == "silent":
+        return
+    stats = m.get("receiver_stats") or {}
+    sender = _sender_stats(m)
+    if not stats:
+        reasons.append("receiver produced no stats")
+    if not sender:
+        reasons.append("sender produced no stats")
+    else:
+        if int(sender.get("send_errors", 0) or 0) > 0:
+            reasons.append(f"sender send_errors={sender.get('send_errors')}")
+        if int(sender.get("packets_tx", 0) or 0) <= 0:
+            reasons.append("sender emitted no packets")
+    expected = _coverage_floor(sc, m)
+    active_end = float(m.get("output_active_end_s", 0.0) or 0.0)
+    if active_end + 1e-6 < expected:
+        reasons.append(f"audio stopped at {active_end:.2f}s; expected active through {expected:.2f}s")
+    if float(m.get("output_duration_s", 0.0) or 0.0) + 1e-6 < expected:
+        reasons.append(f"output duration {m.get('output_duration_s')}s < {expected:.2f}s")
+    ar = m.get("active_ratio_raw")
+    if ar is not None and float(ar) < 0.20:
+        reasons.append(f"active audio ratio {float(ar):.3f} < 0.20")
+
+
+def _quality_checks(sc: Scenario, m: dict[str, Any], reasons: list[str],
+                    min_seg: float, min_p10: float, min_snr: float,
+                    max_drop_ms: float, max_clicks: int, max_zeros_ms: float,
+                    min_aligned: float = 0.9, min_gain_db: float = -3.0,
+                    max_gain_db: float = 3.0, use_non_gap_clicks: bool = False) -> None:
+    seg = float(m.get("median_seg_snr_db", -20.0) or -20.0)
+    p10 = float(m.get("p10_seg_snr_db", -20.0) or -20.0)
+    snr = float(m.get("snr_db", -200.0) or -200.0)
+    aligned = float(m.get("aligned_segment_fraction", 0.0) or 0.0)
+    drop = m.get("dropout_total_ms")
+    drop = 1e9 if drop is None else float(drop)
+    zeros = m.get("digital_silence_total_ms")
+    zeros = 1e9 if zeros is None else float(zeros)
+    clicks_v = m.get("click_count_excluding_gaps" if use_non_gap_clicks else "click_count")
+    clicks = 10**9 if clicks_v is None else int(clicks_v)
+    if seg < min_seg:
+        reasons.append(f"segSNR {seg:.1f} < {min_seg:.1f} dB")
+    if p10 < min_p10:
+        reasons.append(f"p10 segSNR {p10:.1f} < {min_p10:.1f} dB")
+    if snr < min_snr:
+        reasons.append(f"whole-file SNR {snr:.1f} < {min_snr:.1f} dB")
+    if aligned < min_aligned:
+        reasons.append(f"aligned fraction {aligned:.3f} < {min_aligned:.3f}")
+    if drop > max_drop_ms:
+        reasons.append(f"dropout {drop:.1f} ms > {max_drop_ms:.1f} ms")
+    if zeros > max_zeros_ms:
+        reasons.append(f"digital silence {zeros:.1f} ms > {max_zeros_ms:.1f} ms")
+    if clicks > max_clicks:
+        reasons.append(f"clicks {clicks} > {max_clicks}")
+    if not m.get("ok"):
+        reasons.append(f"audio grade {m.get('grade')} ({m.get('error', 'quality too low')})")
+    gains = m.get("gain_db") or []
+    for i, gain in enumerate(gains):
+        if gain is not None and (gain < min_gain_db or gain > max_gain_db):
+            reasons.append(f"channel {i} gain {gain:.2f} dB outside [{min_gain_db}, {max_gain_db}]")
+            break
+    if m.get("channel_swap"):
+        reasons.append("channel swap detected")
+    clip = float(m.get("clipping_pct", 0.0) or 0.0)
+    if clip >= 0.01:
+        reasons.append(f"clipping {clip:.2f}%")
+    dc = float(m.get("dc_offset", 0.0) or 0.0)
+    if abs(dc) > 0.01:
+        reasons.append(f"DC offset {dc:.4f}")
+
+
+def _netem_checks(sc: Scenario, m: dict[str, Any], reasons: list[str]) -> None:
+    n = m.get("netem_stats") or {}
+    if not n:
+        if sc.expect not in ("restart", "stress") or sc.proxy_kill_at is None:
+            reasons.append("network emulator produced no stats")
+        return
+    received = int(n.get("received", 0) or 0)
+    sent = int(n.get("sent", 0) or 0)
+    duplicated = int(n.get("duplicated", 0) or 0)
+    dropped = sum(int(n.get(k, 0) or 0) for k in
+                  ("dropped_loss", "dropped_burst", "dropped_blackout",
+                   "dropped_outage", "dropped_mute"))
+    if received <= 0:
+        reasons.append("network emulator received no packets")
+    if received and sent + dropped != received + duplicated:
+        reasons.append(f"netem accounting mismatch: received={received} sent={sent} "
+                       f"dropped={dropped} duplicated={duplicated}")
+    if int(n.get("reordered", 0) or 0) > 0 and sc.profile not in ("reorder", "reorder_mild",
+                                                                  "bad_wifi", "chaos",
+                                                                  "congested"):
+        if sc.sender_kill_at is None and sc.proxy_kill_at is None:
+            reasons.append(f"unexpected packet reordering in profile {sc.profile}")
+    profile = sc.profile
+    if profile in ("wifi", "lossy", "congested") and int(n.get("dropped_loss", 0) or 0) <= 0:
+        reasons.append(f"profile {profile} dropped no packets")
+    if profile in ("bursty", "bad_wifi") and int(n.get("dropped_burst", 0) or 0) <= 0:
+        reasons.append(f"profile {profile} produced no burst loss")
+    if profile in ("blackout", "cutoff", "random_cutoff") and int(n.get("dropped_outage", 0) or 0) <= 0:
+        reasons.append(f"profile {profile} produced no outage")
+    if profile == "silent" and int(n.get("dropped_mute", 0) or 0) <= 0:
+        reasons.append("silent profile dropped no packets")
+    if profile in ("reorder", "reorder_mild") and int(n.get("reordered", 0) or 0) <= 0:
+        reasons.append(f"profile {profile} did not reorder any packets")
+    if profile == "chaos":
+        if sum(int(n.get(k, 0) or 0) for k in
+               ("duplicated", "corrupted", "truncated")) <= 0:
+            reasons.append("chaos profile produced no duplicate/corruption/truncation event")
+    if profile in ("clean", "lan"):
+        if (dropped or duplicated or int(n.get("reordered", 0) or 0)) \
+                and sc.sender_kill_at is None and sc.proxy_kill_at is None:
+            reasons.append("clean profile unexpectedly impaired packets")
+
+
+def _fec_checks(sc: Scenario, m: dict[str, Any], reasons: list[str]) -> None:
+    if sc.expect != "fec":
+        return
+    r = m.get("receiver_stats") or {}
+    s = _sender_stats(m)
+    if int(r.get("fec", 0) or 0) != int(sc.fec):
+        reasons.append(f"receiver FEC setting {r.get('fec')} != {sc.fec}")
+    if int(r.get("fec_parity_rx", 0) or 0) <= 0:
+        reasons.append("receiver saw no FEC parity packets")
+    data_sent = max(0, int(s.get("packets_tx", 0) or 0) - int(s.get("fec_parity_tx", 0) or 0))
+    data_rx = int(r.get("fec_data_rx", 0) or 0)
+    lost = max(0, data_sent - data_rx)
+    accounted = int(r.get("recovered", 0) or 0) + int(r.get("packets_lost", 0) or 0)
+    if lost > 0 and int(r.get("recovered", 0) or 0) <= 0:
+        reasons.append(f"FEC recovered none of {lost} missing data packets")
+    if lost > 0 and abs(accounted - lost) > max(5, int(0.10 * lost)):
+        reasons.append(f"FEC accounting: lost={lost}, recovered+unrecoverable={accounted}")
+    if int(r.get("recovered", 0) or 0) > lost * 2 + 10:
+        reasons.append(f"FEC recovered={r.get('recovered')} is implausible for lost={lost}")
+
+
+def gate_class(sc: Scenario) -> str:
+    """Return the reporting class for a scenario."""
+    return {
+        "clean": "strict",
+        "impaired": "strict",
+        "plc": "strict",
+        "fec": "strict",
+        "latency": "strict",
+        "outage": "strict",
+        "restart": "strict",
+        "restart_failure": "harness",
+        "reorder": "strict",
+        "drift": "strict",
+        "drift_pitch": "strict",
+        "drift_measure": "sensitivity",
+        "format_mismatch": "strict",
+        "buffer": "strict",
+        "degradation": "sensitivity",
+        "stress": "smoke",
+        "diagnose": "diagnostic",
+        "control": "control",
+        "silent": "expected",
+        "multi": "strict",
+        "multi_recovery": "strict",
+        "multi_sender_recovery": "strict",
+    }.get(sc.expect, "strict")
+
+
+def show_quality_grade(sc: Scenario) -> bool:
+    """Only strict quality scenarios print a letter grade in CI logs."""
+    return sc.expect not in ("stress", "outage", "restart", "restart_failure",
+                             "diagnose", "control", "silent", "degradation",
+                             "multi", "multi_recovery", "multi_sender_recovery")
+
+
 def evaluate(sc: Scenario, m: dict[str, Any], process_failures: list[str]) -> tuple[bool, list[str]]:
     reasons = list(process_failures)
-    # When the receiver itself is restarted, the first WAV is deliberately
-    # truncated by the kill; judge the post-restart capture instead.
-    if sc.receiver_kill_at is not None and m.get("second_capture"):
+    if sc.expect == "restart_failure":
+        observed = any(("restarted receiver" in r or "receiver 2" in r or
+                        "no post-restart" in r) for r in reasons)
+        return observed, ([] if observed else ["expected restart failure was not observed"])
+    if sc.expect == "format_mismatch":
+        stats = m.get("receiver_stats") or {}
+        if not stats:
+            reasons.append("receiver did not report stats")
+        if float(m.get("tail_rms_dbfs", -200) or -200) > -60:
+            reasons.append("receiver decoded audio despite a format mismatch")
+        _netem_checks(sc, m, reasons)
+        return (not reasons), reasons
+    if sc.receiver_kill_at is not None:
+        if not m.get("second_capture"):
+            reasons.append("no post-restart receiver capture")
+            return False, reasons
+        # The first WAV is deliberately truncated by the kill; judge the
+        # post-restart capture, labelled so coverage can use its own clock.
+        parent = m
         m = m["second_capture"]
+        m["_is_second_capture"] = True
+        for key in ("sender_stats", "sender_stats_2", "sender_aggregate",
+                    "netem_stats", "elapsed_s"):
+            if key in parent and key not in m:
+                m[key] = parent[key]
+
+    _common_checks(sc, m, reasons)
+    stats = m.get("receiver_stats") or {}
+
     if sc.expect == "latency":
         ml = m.get("marker_latency") or {}
+        expected_markers = max(1, int(sc.duration * 1000.0 / max(1.0, sc.marker_every_ms)))
         if not ml.get("marker_latency_available"):
             reasons.append("no marker latency measurements")
         else:
-            if ml.get("marker_count", 0) < 5:
-                reasons.append(f"only {ml.get('marker_count')} markers measured")
-            if ml.get("latency_median_ms", 1e9) > 150.0:
-                reasons.append(f"median audio latency {ml.get('latency_median_ms'):.1f} ms > 150 ms")
-            if ml.get("latency_p95_ms", 1e9) > 250.0:
-                reasons.append(f"p95 audio latency {ml.get('latency_p95_ms'):.1f} ms > 250 ms")
+            if ml.get("marker_count", 0) < max(5, int(0.8 * expected_markers)):
+                reasons.append(f"only {ml.get('marker_count')} of {expected_markers} markers measured")
+            max_med = float(sc.thresholds.get("max_latency_median", 20.0))
+            max_p95 = float(sc.thresholds.get("max_latency_p95", 40.0))
+            if ml.get("latency_median_ms", 1e9) > max_med:
+                reasons.append(f"median marker latency {ml.get('latency_median_ms'):.1f} ms > {max_med:.1f} ms")
+            if ml.get("latency_p95_ms", 1e9) > max_p95:
+                reasons.append(f"p95 marker latency {ml.get('latency_p95_ms'):.1f} ms > {max_p95:.1f} ms")
+        if sc.profile in ("clean", "lan"):
+            _quality_checks(sc, m, reasons, 60.0, 40.0, 35.0, 50.0, 10**9, 30.0,
+                            min_aligned=0.95)
+        else:
+            _quality_checks(sc, m, reasons, 20.0, -20.0, -20.0, 150.0, 10**9, 150.0,
+                            min_aligned=0.60, min_gain_db=-25.0, max_gain_db=25.0)
         return (not reasons), reasons
 
     if sc.expect == "silent":
-        # No stream is expected.  The only requirement is that the receiver
-        # survives, emits silence and does not spin/crash.
         if not m.get("receiver_stats"):
             reasons.append("receiver did not report stats")
         if m.get("tail_rms_dbfs", 0) > -60:
             reasons.append("silent-network output is unexpectedly loud")
+        n = m.get("netem_stats") or {}
+        if n and int(n.get("dropped_mute", 0) or 0) <= 0:
+            reasons.append("silent profile did not report dropped mute packets")
         return (not reasons), reasons
 
     if sc.expect == "stress":
-        # Extreme loss/bursts: pass criteria are survival and recovery, not
-        # fidelity.  The report still carries the objective quality numbers.
-        stats = m.get("receiver_stats", {})
-        if not stats or stats.get("frames_rx", 0) <= 0:
+        stats = m.get("receiver_stats") or {}
+        if not stats or int(stats.get("frames_rx", 0) or 0) <= 0:
             reasons.append("receiver produced no audio frames")
         if m.get("tail_rms_dbfs", -200) < -60:
             reasons.append("receiver did not recover any audio")
+        _netem_checks(sc, m, reasons)
         return (not reasons), reasons
 
     if sc.expect == "diagnose":
-        # Diagnostic scenario: always report what happened (including buffer
-        # empty events) without failing the matrix.  Use expect="buffer" for
-        # a hard regression gate.
-        stats = m.get("receiver_stats", {})
+        stats = m.get("receiver_stats") or {}
         if not stats:
             reasons.append("receiver did not report stats")
         tm = m.get("buffer_telemetry") or {}
@@ -876,38 +1328,69 @@ def evaluate(sc: Scenario, m: dict[str, Any], process_failures: list[str]) -> tu
         m["diagnostic_findings"] = findings
         return (not reasons), reasons
 
-    if sc.expect in ("drift", "buffer"):
-        stats = m.get("receiver_stats", {})
-        if not stats or stats.get("frames_rx", 0) <= 0:
+    if sc.expect == "drift_measure":
+        expected = float(sc.tx_clock_ppm - sc.rx_clock_ppm)
+        measured = m.get("buffer_drift_ppm")
+        if measured is None:
+            reasons.append("buffer drift measurement missing")
+        else:
+            tolerance = max(100.0, abs(expected) * 0.35)
+            if abs(float(measured) - expected) > tolerance:
+                reasons.append(f"measured buffer drift {float(measured):.1f} ppm "
+                               f"vs configured {expected:.1f} ppm")
+        _netem_checks(sc, m, reasons)
+        return (not reasons), reasons
+
+    if sc.expect in ("drift", "drift_pitch", "buffer"):
+        stats = m.get("receiver_stats") or {}
+        if not stats or int(stats.get("frames_rx", 0) or 0) <= 0:
             reasons.append("receiver produced no audio frames")
-        if m.get("dropout_total_ms", 1e9) > 100.0:
-            reasons.append("clock drift caused a dropout")
         if m.get("tail_rms_dbfs", -200) < -50:
             reasons.append("clock drift lost the stream")
         tm = m.get("buffer_telemetry") or {}
-        if sc.expect == "buffer":
-            if not tm.get("telemetry_available"):
-                reasons.append("buffer telemetry missing")
-            else:
-                if tm.get("empty_after_settle", 1) > 0:
-                    reasons.append(f"buffer emptied {tm.get('empty_after_settle')} time(s) after settling")
-                if tm.get("underruns_after_settle", 0) > 0:
-                    reasons.append(f"receiver underruns after settle: {tm.get('underruns_after_settle')}")
-                if tm.get("src_starved_after_settle", 0) > 10:
-                    reasons.append(f"SRC starved after settle: {tm.get('src_starved_after_settle')}")
-                pitch = (m.get("pitch") or {}).get("pitch_cents_abs_max")
-                if pitch is not None and pitch > 20.0:
-                    reasons.append(f"pitch bent {pitch:.1f} cents")
+        if not tm.get("telemetry_available"):
+            reasons.append("buffer telemetry missing")
+        else:
+            target = float(tm.get("target_frames", 0) or 0)
+            if target > 0:
+                if float(tm.get("min_total_after_settle", 0) or 0) < 0.50 * target:
+                    reasons.append(f"buffer minimum {tm.get('min_total_after_settle')} < 0.50 target")
+                if float(tm.get("p5_total_after_settle", 0) or 0) < 0.70 * target:
+                    reasons.append(f"buffer p5 {tm.get('p5_total_after_settle')} < 0.70 target")
+            if tm.get("empty_after_settle", 0) > 0:
+                reasons.append(f"buffer emptied {tm.get('empty_after_settle')} time(s) after settling")
+            if tm.get("underruns_after_settle", 0) > 0:
+                reasons.append(f"receiver underruns after settle: {tm.get('underruns_after_settle')}")
+            if tm.get("src_starved_after_settle", 0) > 10:
+                reasons.append(f"SRC starved after settle: {tm.get('src_starved_after_settle')}")
+            if float(tm.get("ratio_peak_to_peak_ppm", 0) or 0) > 3000.0:
+                reasons.append(f"SRC ratio swing {tm.get('ratio_peak_to_peak_ppm'):.0f} ppm > 3000")
+        pitch = (m.get("pitch") or {}).get("pitch_cents_abs_max")
+        if pitch is not None and pitch > 5.0:
+            reasons.append(f"pitch bent {pitch:.2f} cents > 5.0")
+        if sc.expect in ("drift", "buffer"):
+            _quality_checks(sc, m, reasons, 55.0, 35.0, 40.0,
+                            25.0 if sc.expect == "buffer" else 50.0, 100, 30.0)
+        _netem_checks(sc, m, reasons)
         return (not reasons), reasons
 
-    stats = m.get("receiver_stats", {})
-    underruns = stats.get("underruns", 0)
-    min_seg = sc.thresholds.get("min_seg_snr", 35.0 if sc.expect == "clean" else 12.0)
-    max_drop = sc.thresholds.get("max_dropout_ms",
-                                 80.0 if sc.expect == "clean" else sc.duration * 1000.0 * 0.65)
-    max_clicks = sc.thresholds.get("max_clicks", 4 if sc.expect == "clean" else 2000)
-    drop = m.get("dropout_total_ms", 1e9)
-    clicks = m.get("click_count", 1e9)
+    if sc.expect == "degradation":
+        stats = m.get("receiver_stats") or {}
+        zero = float(m.get("digital_silence_total_ms", 0) or 0)
+        drop = float(m.get("dropout_total_ms", 0) or 0)
+        tm = m.get("buffer_telemetry") or {}
+        aligned_v = m.get("aligned_segment_fraction")
+        aligned_frac = 1.0 if aligned_v is None else float(aligned_v)
+        pitch_v = (m.get("pitch") or {}).get("pitch_cents_abs_max")
+        pitch = 0.0 if pitch_v is None else float(pitch_v)
+        degraded = (drop > 50.0 or zero > 50.0 or int(tm.get("empty_after_settle", 0) or 0) > 0
+                    or pitch > 5.0 or aligned_frac < 0.90)
+        if not stats:
+            reasons.append("receiver did not report stats")
+        if not degraded:
+            reasons.append("configured degradation did not appear (test is not sensitive)")
+        m["degradation_detected"] = bool(degraded)
+        return (not reasons), reasons
 
     if sc.expect in ("outage", "restart"):
         segments = [s for s in m.get("segments", [])
@@ -919,36 +1402,133 @@ def evaluate(sc: Scenario, m: dict[str, Any], process_failures: list[str]) -> tu
                 reasons.append(f"post-event waveform match {m.get('best_tail_match', 0):.2f} < 0.80")
             if sc.sender_kill_at is not None and len(segments) < 2:
                 reasons.append("sender restart did not produce a second audio segment")
-        if sc.expect == "outage" and drop < 50.0:
+        if sc.expect == "outage" and float(m.get("dropout_total_ms", 0)) < 50.0:
             reasons.append("scheduled outage produced no measurable dropout")
         if m.get("tail_rms_dbfs", -200) < -50:
             reasons.append("audio did not recover after event")
-        if sc.sender_kill_at is not None and not stats:
-            reasons.append("receiver stats missing after sender restart")
+        if sc.sender_kill_at is not None:
+            max_restart_drop = float(sc.thresholds.get("max_restart_dropout_ms", 1200.0))
+            if float(m.get("dropout_total_ms", 0) or 0) > max_restart_drop:
+                reasons.append(f"sender restart caused {m.get('dropout_total_ms'):.0f} ms "
+                               f"of dropout > {max_restart_drop:.0f} ms")
+            if not stats:
+                reasons.append("receiver stats missing after sender restart")
+        if sc.proxy_kill_at is not None:
+            if not m.get("proxy_2_stats"):
+                reasons.append("second proxy produced no stats")
+            if len(segments) < 2:
+                reasons.append("proxy restart did not produce a second audio segment")
+        # The post-event audio must be a real copy of the probe, not merely
+        # any tonal window.  Require at least one segment with usable SNR.
+        usable = [s for s in segments
+                  if float(s.get("median_seg_snr_db", -20) or -20) >= 40.0]
+        if sc.expect == "restart" and sc.sender_kill_at is not None:
+            if segments and float(segments[-1].get("median_seg_snr_db", -20)
+                                  or -20) < 40.0:
+                reasons.append("final post-restart segment did not reach 40 dB segSNR")
+        if segments and not usable and sc.expect == "restart" and sc.receiver_kill_at is None:
+            reasons.append("post-event segments did not reach 40 dB segSNR")
+        _netem_checks(sc, m, reasons)
         return (not reasons), reasons
 
-    if not m.get("ok"):
-        reasons.append(f"audio grade {m.get('grade')} ({m.get('error', 'quality too low')})")
-    seg = m.get("median_seg_snr_db", -20.0)
-    if seg < min_seg:
-        reasons.append(f"segSNR {seg:.1f} < {min_seg:.1f} dB")
-    if drop > max_drop:
-        reasons.append(f"dropout {drop:.0f} ms > {max_drop:.0f} ms")
-    if clicks > max_clicks:
-        reasons.append(f"clicks {clicks} > {max_clicks}")
+    if sc.expect == "control":
+        # A deliberately degraded control run.  It is a baseline, not a
+        # pass/fail quality gate; keep the process/coverage checks above.
+        _netem_checks(sc, m, reasons)
+        return (not reasons), reasons
+
+    if sc.expect == "reorder":
+        _quality_checks(sc, m, reasons, 20.0, 5.0, 8.0, sc.duration * 250.0, 200, 200.0,
+                        min_aligned=0.85)
+        _netem_checks(sc, m, reasons)
+        if int((m.get("receiver_stats") or {}).get("reorders", 0) or 0) <= 0:
+            reasons.append("receiver reported no reordered packets")
+        return (not reasons), reasons
+
+    # clean / quality / impaired / plc / fec
+    stats = m.get("receiver_stats") or {}
     if sc.expect == "clean":
-        # The receiver deliberately outlives the sender so it can flush its
-        # own duration timer; callbacks after the stream ends count as
-        # underruns/starvation and are not a quality failure.  Audio metrics
-        # (dropouts, clicks, SNR) already cover the live part.
-        if stats.get("packets_lost", 0) not in (0, None):
+        _quality_checks(sc, m, reasons, 65.0, 40.0, 35.0, 0.5, 0, 0.0,
+                        min_aligned=0.96, min_gain_db=-2.5)
+        if int(stats.get("packets_lost", 0) or 0) != 0:
             reasons.append(f"packets_lost={stats.get('packets_lost')} on clean network")
+        thd = m.get("thd_n_percent")
+        if thd is not None and float(thd) > 1.0:
+            reasons.append(f"THD+N {thd:.2f}% > 1.0%")
+    elif sc.expect == "plc":
+        _quality_checks(sc, m, reasons, 20.0, 10.0, 12.0, 20.0, 100, 25.0,
+                        min_aligned=0.90, use_non_gap_clicks=True)
+        if int(stats.get("plc", 0) or 0) != 1:
+            reasons.append("receiver PLC flag is not enabled")
+    elif sc.expect == "fec":
+        _quality_checks(sc, m, reasons, 40.0, 25.0, 20.0, 20.0, 20, 25.0,
+                        min_aligned=0.95)
+        _fec_checks(sc, m, reasons)
+    elif sc.expect == "impaired":
+        _quality_checks(sc, m, reasons, 20.0, 5.0, 8.0,
+                        max(50.0, sc.duration * 100.0), 200, 100.0,
+                        min_aligned=0.85)
+    else:
+        _quality_checks(sc, m, reasons, 20.0, 5.0, 5.0,
+                        sc.duration * 250.0, 500, 250.0, min_aligned=0.80)
+    _netem_checks(sc, m, reasons)
     return (not reasons), reasons
 
 
 # ---------------------------------------------------------------------------
 # Unit tests and report
 # ---------------------------------------------------------------------------
+
+def compare_feature_pairs(results: dict[str, Any]) -> list[str]:
+    """Cross-scenario checks: a named feature must beat its control."""
+    by_name = {r.get("scenario", {}).get("name"): r for r in results["scenarios"]}
+    reasons: list[str] = []
+    results["comparisons"] = []
+
+    def add(name: str, passed: bool, detail: str) -> None:
+        results["comparisons"].append({"name": name, "passed": passed,
+                                       "detail": detail})
+        if not passed:
+            reasons.append(f"{name}: {detail}")
+
+    fec = by_name.get("wifi_fec4")
+    nofec = by_name.get("lossy_nofec")
+    if fec and nofec:
+        fec_snr = float(fec.get("snr_db", -200) or -200)
+        nofec_snr = float(nofec.get("snr_db", -200) or -200)
+        recovered = int((fec.get("receiver_stats") or {}).get("recovered", 0) or 0)
+        add("fec_vs_nofec",
+            recovered > 0 and fec_snr >= nofec_snr + 3.0,
+            f"recovered={recovered}, FEC SNR={fec_snr:.1f} dB, "
+            f"no-FEC SNR={nofec_snr:.1f} dB")
+
+    plc = by_name.get("wifi_plc")
+    noplc = by_name.get("wifi_no_plc")
+    if plc and noplc:
+        pz = plc.get("digital_silence_total_ms")
+        plc_zero = 1e9 if pz is None else float(pz)
+        nz = noplc.get("digital_silence_total_ms")
+        noplc_zero = 1e9 if nz is None else float(nz)
+        plc_snr = float(plc.get("snr_db", -200) or -200)
+        noplc_snr = float(noplc.get("snr_db", -200) or -200)
+        add("plc_vs_noplc",
+            plc_zero <= noplc_zero * 0.8 + 5.0 and plc_snr >= noplc_snr - 3.0,
+            f"PLC silence={plc_zero:.1f} ms vs no-PLC={noplc_zero:.1f} ms; "
+            f"PLC SNR={plc_snr:.1f} dB vs no-PLC={noplc_snr:.1f} dB")
+
+    drift0 = by_name.get("clean_drift_comp_0ppm")
+    cleanref = by_name.get("clean_multitone_24")
+    if drift0 and cleanref:
+        dsnr = float(drift0.get("median_seg_snr_db", -20) or -20)
+        csnr = float(cleanref.get("median_seg_snr_db", -20) or -20)
+        results["comparisons"].append({
+            "name": "drift_comp_0ppm_transparency",
+            "passed": dsnr >= csnr - 10.0,
+            "detail": f"0 ppm drift-comp segSNR={dsnr:.1f} dB vs clean={csnr:.1f} dB",
+        })
+
+    return reasons
+
 
 def run_unit(bin_path: Path) -> dict[str, Any]:
     if not bin_path.exists():
@@ -971,6 +1551,7 @@ def write_report(out_dir: Path, results: dict[str, Any]) -> None:
         f"- Platform: `{results['platform']}`",
         f"- Binary: `{results['binary']}`",
         f"- Mode: `{results['mode']}`",
+        f"- Strict: {results.get('strict_passed', 0)}/{results.get('strict_total', 0)} passed",
         "",
     ]
     unit = results.get("unit")
@@ -985,10 +1566,13 @@ def write_report(out_dir: Path, results: dict[str, Any]) -> None:
         lines.append("")
 
     lines += ["## Scenarios", "",
-              "| Scenario | Profile | Format | Features | Result | Grade | segSNR dB | Dropout ms | Clicks | THD+N % | Latency ms | Drift ppm | Pitch ct | Empty-after-settle | Marker med/p95 ms |",
-              "|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+              "| Scenario | Gate | Profile | Format | Features | Result | Grade | segSNR dB | p10 dB | aligned | Zeros ms | Dropout ms | Clicks | THD+N % | Drift ppm | Pitch ct | Empty-after-settle | Marker med/p95 ms |",
+              "|---|---|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for r in results["scenarios"]:
         sc = r["scenario"]
+        dr = (r.get("second_capture")
+              if sc.get("receiver_kill_at") is not None and r.get("second_capture")
+              else r)
         feats = []
         if sc["plc"]:
             feats.append("PLC")
@@ -998,24 +1582,37 @@ def write_report(out_dir: Path, results: dict[str, Any]) -> None:
             feats.append("drift")
         if sc["sender_kill_at"] or sc["receiver_kill_at"] or sc["proxy_kill_at"]:
             feats.append("restart")
+        result = "PASS" if r.get("passed") else "FAIL"
         lines.append(
-            f"| {sc['name']} | {sc['profile']} | {sc['channels']}ch/{sc['bit_depth']}b | "
-            f"{', '.join(feats) or '-'} | {'PASS' if r.get('passed') else 'FAIL'} | "
-            f"{r.get('grade')} | {fmt(r.get('median_seg_snr_db'))} | "
-            f"{fmt(r.get('dropout_total_ms'))} | {fmt(r.get('click_count'))} | "
-            f"{fmt(r.get('thd_n_percent'))} | {fmt(r.get('latency_ms'))} | "
-            f"{fmt(r.get('drift_ppm'))} | "
-            f"{fmt((r.get('pitch') or {}).get('pitch_cents_abs_max'))} | "
-            f"{fmt((r.get('buffer_telemetry') or {}).get('empty_after_settle'))} | "
-            f"{fmt((r.get('marker_latency') or {}).get('latency_median_ms'))}/"
-            f"{fmt((r.get('marker_latency') or {}).get('latency_p95_ms'))} |"
+            f"| {sc['name']} | {r.get('gate', '-')} | {sc['profile']} | {sc['channels']}ch/{sc['bit_depth']}b | "
+            f"{', '.join(feats) or '-'} | {result} | "
+            f"{dr.get('grade')} | {fmt(dr.get('median_seg_snr_db'))} | "
+            f"{fmt(dr.get('p10_seg_snr_db'))} | {fmt(dr.get('aligned_segment_fraction'), 3)} | "
+            f"{fmt(dr.get('digital_silence_total_ms'))} | "
+            f"{fmt(dr.get('dropout_total_ms'))} | {fmt(dr.get('click_count'))} | "
+            f"{fmt(dr.get('thd_n_percent'))} | {fmt(dr.get('drift_ppm'))} | "
+            f"{fmt((dr.get('pitch') or {}).get('pitch_cents_abs_max'))} | "
+            f"{fmt((dr.get('buffer_telemetry') or {}).get('empty_after_settle'))} | "
+            f"{fmt((dr.get('marker_latency') or {}).get('latency_median_ms'))}/"
+            f"{fmt((dr.get('marker_latency') or {}).get('latency_p95_ms'))} |"
         )
+    lines += ["", "## Feature comparisons", ""]
+    comparisons = results.get("comparisons") or []
+    if comparisons:
+        for c in comparisons:
+            lines.append(f"- {'PASS' if c.get('passed') else 'FAIL'}: "
+                         f"**{c.get('name')}** — {c.get('detail')}")
+    else:
+        lines.append("None (quick mode has no control pairs).")
     lines += ["", "## Details", ""]
     for r in results["scenarios"]:
         sc = r["scenario"]
+        result = "PASS" if r.get("passed") else "FAIL"
         lines += [f"### {sc['name']}", "",
-                  f"- Result: **{'PASS' if r.get('passed') else 'FAIL'}**",
+                  f"- Result: **{result}**",
                   f"- Grade: {r.get('grade')}"]
+        if not r.get("passed") and sc.get("known_issue"):
+            lines.append(f"- Product issue context: {sc['known_issue']}")
         if r.get("failure_reasons"):
             lines.append(f"- Reasons: {'; '.join(r['failure_reasons'])}")
         if r.get("multi"):
@@ -1035,6 +1632,11 @@ def write_report(out_dir: Path, results: dict[str, Any]) -> None:
                          f"clock_scale={fmt(am.get('clock_scale'), 9)} "
                          f"effective_rate={fmt(am.get('effective_rate'), 3)} Hz "
                          f"callbacks={am.get('callbacks')}")
+            if "callback_busy_avg_ms" in am:
+                lines.append(f"- Backend timing: late_avg={fmt(am.get('late_avg_ms'), 3)} ms "
+                             f"late_max={fmt(am.get('late_max_ms'), 3)} ms "
+                             f"busy_avg={fmt(am.get('callback_busy_avg_ms'), 3)} ms "
+                             f"busy_max={fmt(am.get('callback_busy_max_ms'), 3)} ms")
         stats = r.get("receiver_stats") or {}
         if stats:
             lines.append(f"- Receiver: packets={stats.get('packets_rx')} lost={stats.get('packets_lost')} "
@@ -1126,13 +1728,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.quick and not args.full:
         args.quick = True
-    scenarios = full_scenarios() if args.full else quick_scenarios()
+    all_scenarios = full_scenarios() if args.full else quick_scenarios()
     if args.scenario:
         wanted = set(args.scenario)
-        scenarios = [s for s in scenarios if s.name in wanted]
+        scenarios = [s for s in all_scenarios if s.name in wanted]
         if not scenarios:
             print(f"no scenarios matched {sorted(wanted)}", file=sys.stderr)
             return 2
+    else:
+        # Run the whole matrix.  Product defects are real test failures; they
+        # are never excluded or downgraded by the runner.
+        scenarios = all_scenarios
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1167,6 +1773,7 @@ def main(argv: list[str] | None = None) -> int:
         "mode": "full" if args.full else "quick",
         "unit": unit,
         "scenarios": [],
+        "findings": [],
     }
 
     failures = 0
@@ -1186,6 +1793,32 @@ def main(argv: list[str] | None = None) -> int:
             results["scenarios"].append(m)
             if not m.get("passed"):
                 failures += 1
+                results["findings"].append({
+                    "scenario": name,
+                    "finding": sc2.known_issue or "test failed",
+                    "reasons": m.get("failure_reasons", []),
+                })
+
+    gate_counts: dict[str, dict[str, int]] = {}
+    for m in results["scenarios"]:
+        gate = m.get("gate") or gate_class(Scenario(**m["scenario"]))
+        c = gate_counts.setdefault(gate, {"total": 0, "passed": 0})
+        c["total"] += 1
+        if m.get("passed"):
+            c["passed"] += 1
+    results["gate_counts"] = gate_counts
+    results["strict_total"] = gate_counts.get("strict", {}).get("total", 0)
+    results["strict_passed"] = gate_counts.get("strict", {}).get("passed", 0)
+
+    pair_reasons = compare_feature_pairs(results)
+    if pair_reasons:
+        failures += len(pair_reasons)
+        for reason in pair_reasons:
+            results["findings"].append({
+                "scenario": "feature-pair-comparison",
+                "finding": reason,
+                "reasons": [reason],
+            })
 
     if args.fuzz:
         print("[fuzz] running UDP protocol fuzzer", flush=True)
@@ -1202,20 +1835,50 @@ def main(argv: list[str] | None = None) -> int:
             failures += 1
         print(p.stdout.strip(), flush=True)
 
-    if unit and not unit.get("skipped") and not unit.get("passed"):
+    if unit and unit.get("skipped") and not args.no_unit:
+        print(f"unit tests were not built: {unit.get('reason')}", file=sys.stderr)
         failures += 1
+        results["findings"].append({
+            "scenario": "unit_tests",
+            "finding": "unit tests were not built",
+            "reasons": [str(unit.get("reason"))],
+        })
+    elif unit and not unit.get("skipped") and not unit.get("passed"):
+        failures += 1
+        unit_lines = [
+            line for line in
+            (unit.get("stdout", "") + "\n" + unit.get("stderr", "")).splitlines()
+            if line.strip().startswith(("FAIL", "ERROR", "SUMMARY"))
+        ]
+        results["findings"].append({
+            "scenario": "unit_tests",
+            "finding": "unit test failures",
+            "reasons": unit_lines or [unit.get("stdout", "").strip()],
+        })
 
     results["finished"] = datetime.now().isoformat(timespec="seconds")
-    results["passed"] = failures == 0 and not (
-        unit and not unit.get("skipped") and not unit.get("passed"))
+    results["findings_count"] = len(results["findings"])
+    results["passed"] = failures == 0
     (out_dir / "results.json").write_text(
         json.dumps(jsonable(results), indent=2, allow_nan=True), encoding="utf-8")
     write_report(out_dir, results)
+    if results.get("findings"):
+        fl = ["# ULLLAS local findings", "",
+              "Product defects exposed by the test suite.", ""]
+        for f in results["findings"]:
+            fl.append(f"- **{f['scenario']}**: {f['finding']}")
+            for reason in f.get("reasons", []):
+                fl.append(f"  - {reason}")
+        (out_dir / "FINDINGS.md").write_text("\n".join(fl) + "\n", encoding="utf-8")
 
     print("")
     print(f"results: {out_dir / 'results.json'}")
     print(f"report : {out_dir / 'report.md'}")
-    print(f"overall: {'PASS' if results['passed'] else 'FAIL'} ({failures} failing scenario(s))")
+    if results["passed"]:
+        print(f"overall: PASS ({len(results['scenarios'])}/{len(results['scenarios'])} "
+              "scenarios passed)")
+    else:
+        print(f"overall: FAIL ({failures} failure(s))")
     return 0 if results["passed"] else 1
 
 

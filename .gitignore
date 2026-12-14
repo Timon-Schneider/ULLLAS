@@ -40,6 +40,9 @@ capture.csv
 gmon.out
 perf.data*
 tests/out/
+# Local product findings ledger and review checklist (not for public CI/GitHub)
+tests/FINDINGS.md
+tests/REVIEW_TODO.md
 build-fuzz/
 build-asan/
 build-clean/
