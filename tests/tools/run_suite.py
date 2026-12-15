@@ -63,6 +63,12 @@ class Scenario:
     rx_clock_ppm: float = 0.0
     tx_clock_ramp_ppm_per_s: float = 0.0
     rx_clock_ramp_ppm_per_s: float = 0.0
+    tx_callback_jitter_ms: float = 0.0
+    rx_callback_jitter_ms: float = 0.0
+    tx_callback_jitter_prob: float = 0.0
+    rx_callback_jitter_prob: float = 0.0
+    rx_timestamp_jitter_ms: float = 0.0
+    rx_timestamp_jitter_prob: float = 0.0
     marker_every_ms: float = 0.0
     probe: str = "tones"
     input_dtype: str = "float32"
@@ -177,6 +183,13 @@ def full_scenarios() -> list[Scenario]:
                  rx_clock_ppm=-100, drift_comp=True, expect="diagnose"),
         Scenario("buffer_soak_jitter4", "clean", duration=30, jitter=4,
                  rx_clock_ppm=-100, drift_comp=True, expect="buffer"),
+        # Receiver callback scheduling jitter (e.g. Windows/JACK thread
+        # preemption): noisy callback timestamps must never drive the SRC
+        # ratio into a buffer-emptying limit cycle.
+        Scenario("drift_comp_sched_jitter_rx", "clean", duration=12,
+                 buffer=256, jitter=2, drift_comp=True,
+                 rx_timestamp_jitter_ms=20.0,
+                 rx_timestamp_jitter_prob=0.25, expect="drift"),
         Scenario("latency_clean_markers", "clean", duration=10,
                  marker_every_ms=500, expect="latency",
                  thresholds={"max_latency_median": 20.0,
@@ -526,12 +539,21 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     env_rx["ULLLAS_TEST_RX_CLOCK_PPM"] = f"{sc.rx_clock_ppm:.3f}"
     if sc.rx_clock_ramp_ppm_per_s:
         env_rx["ULLLAS_TEST_RX_CLOCK_RAMP_PPM_PER_S"] = f"{sc.rx_clock_ramp_ppm_per_s:.3f}"
+    if sc.rx_callback_jitter_ms > 0.0:
+        env_rx["ULLLAS_TEST_RX_JITTER_MS"] = f"{sc.rx_callback_jitter_ms:.3f}"
+        env_rx["ULLLAS_TEST_RX_JITTER_PROB"] = f"{sc.rx_callback_jitter_prob:.4f}"
+    if sc.rx_timestamp_jitter_ms > 0.0:
+        env_rx["ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS"] = f"{sc.rx_timestamp_jitter_ms:.3f}"
+        env_rx["ULLLAS_TEST_RX_TIMESTAMP_JITTER_PROB"] = f"{sc.rx_timestamp_jitter_prob:.4f}"
     env_rx["ULLLAS_TEST_READY"] = str(case_dir / "receiver.ready")
     env_tx = dict(os.environ, **common)
     env_tx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 2.5:.3f}"
     env_tx["ULLLAS_TEST_TX_CLOCK_PPM"] = f"{sc.tx_clock_ppm:.3f}"
     if sc.tx_clock_ramp_ppm_per_s:
         env_tx["ULLLAS_TEST_TX_CLOCK_RAMP_PPM_PER_S"] = f"{sc.tx_clock_ramp_ppm_per_s:.3f}"
+    if sc.tx_callback_jitter_ms > 0.0:
+        env_tx["ULLLAS_TEST_TX_JITTER_MS"] = f"{sc.tx_callback_jitter_ms:.3f}"
+        env_tx["ULLLAS_TEST_TX_JITTER_PROB"] = f"{sc.tx_callback_jitter_prob:.4f}"
     env_tx["ULLLAS_TEST_WAV_OUT"] = ""
     env_tx["ULLLAS_TEST_STATS"] = str(case_dir / "sender_stats.json")
     env_tx["ULLLAS_TEST_STATS_JSONL"] = str(case_dir / "sender_stats.jsonl")

@@ -89,6 +89,7 @@ Notable full-matrix groups:
 - `clean_drift_comp_0ppm`: 0 ppm drift-comp control; currently fails on real SRC distortion.
 - `drift_measure_tx_plus_500ppm`: validates the buffer-slope drift estimator against a known clock error.
 - `drift_comp_tx/rx_*`, `drift_comp_*_1500ppm`, `drift_comp_pitch_*`: independent sender/receiver clock errors in both directions; quality/pitch/buffer failures are real test failures.
+- `drift_comp_sched_jitter_rx`: deterministic receiver callback-timestamp jitter; noisy rate estimates must not drive the SRC ratio into oscillation, underruns or dropouts.
 - `drift_no_comp_tx_minus_1500ppm`: a sensitivity control; the suite requires the uncompensated stream to actually degrade.
 - `buffer_soak_0ppm`: 0 ppm drift-comp buffer gate.
 - `buffer_soak_tx_plus_100`, `buffer_soak_tx_minus_1500ppm`, `buffer_soak_jitter4`: buffer-stability and fidelity gates.
@@ -311,6 +312,10 @@ These are only read when `ulllas_test` is built with `ULLLAS_TEST_BACKEND`
 | `ULLLAS_TEST_MARKER_EVENTS` | sender marker wall-clock event log |
 | `ULLLAS_TEST_JITTER_MS` | extra callback delay (milliseconds) |
 | `ULLLAS_TEST_JITTER_PROB` | probability of that delay per callback |
+| `ULLLAS_TEST_TX_JITTER_MS` / `RX_JITTER_MS` | role-specific callback scheduling jitter delay |
+| `ULLLAS_TEST_TX_JITTER_PROB` / `RX_JITTER_PROB` | role-specific callback scheduling jitter probability |
+| `ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS` | deterministic receiver rate-estimator timestamp jitter |
+| `ULLLAS_TEST_RX_TIMESTAMP_JITTER_PROB` | probability of that timestamp jitter per callback |
 | `ULLLAS_TEST_SEED` | deterministic jitter seed |
 | `ULLLAS_TEST_STATS` | final JSON counters path |
 | `ULLLAS_TEST_STATS_JSONL` | periodic JSONL counters path |

@@ -25,6 +25,8 @@
  *   ULLLAS_TEST_MARKER_EVENTS    sender click wall-clock event log
  *   ULLLAS_TEST_JITTER_MS    extra callback delay added with probability ...
  *   ULLLAS_TEST_JITTER_PROB  ... this probability per callback (0..1)
+ *   ULLLAS_TEST_TX/RX_JITTER_MS/PROB  role-specific callback scheduling jitter
+ *   ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS/PROB  deterministic timestamp jitter
  *   ULLLAS_TEST_SEED         deterministic jitter seed
  *   ULLLAS_TEST_VERBOSE      print one JSON summary line at finish
  */
@@ -148,6 +150,33 @@ static volatile int g_test_done = 0;
 
 int test_backend_should_stop(void) {
     return g_test_done;
+}
+
+/* Deterministic injected timestamp jitter for the receiver clock-rate
+ * estimator.  This models the timestamp disturbance seen when the OS
+ * schedules audio callbacks unevenly, without changing the simulated
+ * audio-block cadence itself.  Called only from the audio callback. */
+static int         g_ts_jitter_ready = 0;
+static double      g_ts_jitter_ms = 0.0;
+static double      g_ts_jitter_prob = 0.0;
+static unsigned int g_ts_jitter_rng = 0x13579BDFu;
+
+double test_backend_rx_timestamp(double now) {
+    if (!g_ts_jitter_ready) {
+        g_ts_jitter_ready = 1;
+        const char *ms = getenv("ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS");
+        const char *pr = getenv("ULLLAS_TEST_RX_TIMESTAMP_JITTER_PROB");
+        g_ts_jitter_ms   = ms && *ms ? atof(ms) : 0.0;
+        g_ts_jitter_prob = pr && *pr ? atof(pr) : 0.0;
+        if (g_ts_jitter_prob < 0.0) g_ts_jitter_prob = 0.0;
+        if (g_ts_jitter_prob > 1.0) g_ts_jitter_prob = 1.0;
+        if (g_ts_jitter_ms < 0.0) g_ts_jitter_ms = 0.0;
+    }
+    if (g_ts_jitter_prob <= 0.0 || g_ts_jitter_ms <= 0.0) return now;
+    g_ts_jitter_rng = g_ts_jitter_rng * 1664525u + 1013904223u;
+    double r = (double)(g_ts_jitter_rng & 0xFFFFFFu) / (double)0x1000000u;
+    if (r < g_ts_jitter_prob) return now + g_ts_jitter_ms / 1000.0;
+    return now;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -594,14 +623,26 @@ static void backend_thread(TestBackend *tb) {
     tb->next_time  = tb->start_time;
 
     while (tb->running) {
-        sleep_until(tb->next_time);
+        double jitter_delay = 0.0;
+        if (tb->jitter_prob > 0.0 && tb->jitter_ms > 0.0) {
+            double r = (double)(rng_next(tb) & 0xFFFFFFu) / (double)0x1000000u;
+            if (r < tb->jitter_prob) {
+                jitter_delay = tb->jitter_ms / 1000.0;
+                tb->jitter_events++;
+            }
+        }
+        double intended_time = tb->next_time + jitter_delay;
+        sleep_until(intended_time);
 
         double now = now_seconds();
         double elapsed = now - tb->wall_start;
         double scale = tb->clock_scale + tb->clock_ramp_ppm_per_s * elapsed * 1e-6;
         if (scale < 0.5) scale = 0.5;
         if (scale > 1.5) scale = 1.5;
-        double lateness = now - tb->next_time;
+        /* Measure host lateness relative to the intended (including injected
+         * jitter) deadline so deliberate scheduling jitter is not mistaken
+         * for a stalled runner and is therefore deterministic. */
+        double lateness = now - intended_time;
         if (lateness > 0.0) {
             tb->late_total_s += lateness;
             if (lateness > tb->late_max_s) tb->late_max_s = lateness;
@@ -635,14 +676,6 @@ static void backend_thread(TestBackend *tb) {
         tb->callbacks++;
 
         tb->next_time += tb->period * scale;
-
-        if (tb->jitter_prob > 0.0 && tb->jitter_ms > 0.0) {
-            double r = (double)(rng_next(tb) & 0xFFFFFFu) / (double)0x1000000u;
-            if (r < tb->jitter_prob) {
-                tb->next_time += tb->jitter_ms / 1000.0;
-                tb->jitter_events++;
-            }
-        }
 
         if (tb->duration > 0.0 && now - tb->start_time >= tb->duration) break;
     }
@@ -732,8 +765,12 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     if (!ramp || !*ramp) ramp = getenv("ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S");
     tb->clock_ramp_ppm_per_s = ramp && *ramp ? atof(ramp) : 0.0;
 
-    const char *jit_ms = getenv("ULLLAS_TEST_JITTER_MS");
-    const char *jit_pr = getenv("ULLLAS_TEST_JITTER_PROB");
+    const char *jit_ms = getenv(tb->is_sender ? "ULLLAS_TEST_TX_JITTER_MS"
+                                             : "ULLLAS_TEST_RX_JITTER_MS");
+    if (!jit_ms || !*jit_ms) jit_ms = getenv("ULLLAS_TEST_JITTER_MS");
+    const char *jit_pr = getenv(tb->is_sender ? "ULLLAS_TEST_TX_JITTER_PROB"
+                                             : "ULLLAS_TEST_RX_JITTER_PROB");
+    if (!jit_pr || !*jit_pr) jit_pr = getenv("ULLLAS_TEST_JITTER_PROB");
     tb->jitter_ms      = jit_ms && *jit_ms ? atof(jit_ms) : 0.0;
     tb->jitter_prob    = jit_pr && *jit_pr ? atof(jit_pr) : 0.0;
     if (tb->jitter_ms < 0.0) tb->jitter_ms = 0.0;

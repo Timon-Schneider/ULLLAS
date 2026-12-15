@@ -355,7 +355,6 @@ static void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal
  * mistaken for clock drift. */
 #define DRIFT_BUF_TAU_S             1.00
 #define DRIFT_FEED_TAU_S            0.25
-#define DRIFT_FEED_SLOW_TAU_S       1.50
 #define DRIFT_FEED_MAX_UNC_PPM      60.0
 #define DRIFT_P_TAU_S               3.00
 #define DRIFT_RATIO_TAU_S           0.15
@@ -408,6 +407,7 @@ extern AudioBackend *jack_backend_create(void);
 extern AudioBackend *test_backend_create(void);
 extern int           test_backend_should_stop(void);
 extern double        test_backend_now_seconds(void);
+extern double        test_backend_rx_timestamp(double now);
 #endif
 
 static int app_should_run(void) {
@@ -611,8 +611,13 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
     size_t avail = rb_available_read_frames(&st->rb);
 
     st->audio_frames += (uint64_t)nframes;
-    if (st->drift_comp_enabled)
-        rate_add(&st->rx_rate, st->audio_frames, mono_seconds(), (double)st->sample_rate);
+    if (st->drift_comp_enabled) {
+        double rx_ts = mono_seconds();
+#ifdef ULLLAS_TEST_BACKEND
+        rx_ts = test_backend_rx_timestamp(rx_ts);
+#endif
+        rate_add(&st->rx_rate, st->audio_frames, rx_ts, (double)st->sample_rate);
+    }
 
 #ifdef ULLLAS_TEST_BACKEND
     if (st->telemetry) {
@@ -699,31 +704,29 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
                 st->buf_smooth += ab * (buffered - st->buf_smooth);
             }
 
-            /* Robust feed-forward sender/receiver clock ratio.  The first
-             * valid estimate is applied immediately (bounded by the ratio
-             * slew limiter) so startup does not waste half a second at
-             * ratio=1 while a large relative drift fills/drains the buffer. */
+            /* Robust feed-forward sender/receiver clock ratio.  Only accept
+             * an estimate when the fit uncertainty is low: desktop scheduler
+             * jitter (or a stalled callback/network thread) makes short-window
+             * rate fits temporarily biased by thousands of ppm.  Freezing the
+             * last confident estimate keeps the safety trim in charge until
+             * the estimator settles again, instead of chasing corrupted rate
+             * data into a buffer-emptying limit cycle.  The first confident
+             * estimate is applied immediately (bounded by the slew limiter)
+             * so startup does not waste half a second at ratio=1 while a
+             * large relative drift fills/drains the buffer. */
             if (st->tx_rate.valid && st->rx_rate.valid) {
                 double feed_raw = st->rx_rate.rate / st->tx_rate.rate;
                 if (fabs(feed_raw - 1.0) < DRIFT_FEED_SNAP) feed_raw = 1.0;
-                if (feed_raw >= 1.0 - max_dev && feed_raw <= 1.0 + max_dev) {
-                    int confident =
-                        st->tx_rate.slope_unc_ppm < DRIFT_FEED_MAX_UNC_PPM &&
-                        st->rx_rate.slope_unc_ppm < DRIFT_FEED_MAX_UNC_PPM;
+                int confident =
+                    st->tx_rate.slope_unc_ppm < DRIFT_FEED_MAX_UNC_PPM &&
+                    st->rx_rate.slope_unc_ppm < DRIFT_FEED_MAX_UNC_PPM;
+                if (confident && feed_raw >= 1.0 - max_dev &&
+                    feed_raw <= 1.0 + max_dev) {
                     if (!st->drift_feed_ready) {
-                        if (confident) {
-                            st->feed_smooth      = feed_raw;
-                            st->drift_feed_ready = 1;
-                        } else if (dt > 0.0) {
-                            /* Noisy lossy-link arrivals: never make an
-                             * unvalidated first jump; ease in slowly. */
-                            double af = 1.0 - exp(-dt / DRIFT_FEED_SLOW_TAU_S);
-                            st->feed_smooth += af * (feed_raw - st->feed_smooth);
-                        }
+                        st->feed_smooth      = feed_raw;
+                        st->drift_feed_ready = 1;
                     } else if (dt > 0.0) {
-                        double tau = confident ? DRIFT_FEED_TAU_S
-                                               : DRIFT_FEED_SLOW_TAU_S;
-                        double af = 1.0 - exp(-dt / tau);
+                        double af = 1.0 - exp(-dt / DRIFT_FEED_TAU_S);
                         st->feed_smooth += af * (feed_raw - st->feed_smooth);
                     }
                 }
