@@ -74,6 +74,7 @@ typedef struct {
 
     int channels;
     int bit_depth;
+    int sample_rate;
     int max_samples_per_packet;
 
     bool running;
@@ -95,7 +96,7 @@ void udp_sender_destroy(UdpSender *tx);
 int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int channels_count, int samples);
 
 int  udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, const char *mcast_addr,
-                       const char *iface_addr, bool multicast, int channels, int bit_depth,
+                       const char *iface_addr, bool multicast, int sample_rate, int channels, int bit_depth,
                        int max_samples_per_packet);
 void udp_receiver_destroy(UdpReceiver *rx);
 

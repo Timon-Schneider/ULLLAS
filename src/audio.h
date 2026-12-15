@@ -22,9 +22,16 @@ typedef int (*audio_callback_t)(
 
 typedef struct AudioBackend AudioBackend;
 
+/* Channel map contract:
+ *   in_channel_map[stream_ch]  = physical input channel to capture
+ *   out_channel_map[stream_ch] = physical output channel to play
+ * NULL means the identity map 0..num_ch-1.  The callback always sees
+ * num_in_ch / num_out_ch stream channels in stream order; the backend
+ * applies the map at the hardware boundary. */
 typedef struct {
     int (*init)(AudioBackend *ab, const char *device_name,
                 unsigned int sample_rate, int num_in_ch, int num_out_ch,
+                const int *in_channel_map, const int *out_channel_map,
                 int buffer_size, audio_callback_t cb, void *userdata);
     int (*start)(AudioBackend *ab);
     int (*stop)(AudioBackend *ab);

@@ -76,6 +76,7 @@ int fec_rx_init(FecRxState *st, int group_size, size_t payload_size) {
     st->enabled      = 1;
     st->head_seq     = 0;
     st->head_idx     = 0;
+    st->head_off     = 0;
     st->started      = 0;
     st->max_seq_seen = 0;
     st->have_max_seq = 0;
@@ -98,6 +99,7 @@ void fec_rx_reset(FecRxState *st) {
     memset(st->slot_kind, 0, (size_t)st->window_size);
     st->head_seq     = 0;
     st->head_idx     = 0;
+    st->head_off     = 0;
     st->started      = 0;
     st->max_seq_seen = 0;
     st->have_max_seq = 0;
@@ -118,9 +120,11 @@ static void emit_head_slot(FecRxState *st, FecRxEmitCb emit, void *ud) {
     uint8_t  *pl   = st->payloads + (size_t)idx * st->payload_size;
 
     /* The last slot of each group is the parity position, not an audio
-     * packet.  If the parity never arrived it is still empty here; that is
-     * not a lost audio frame and must not generate a PLC block. */
-    int parity_pos = ((st->head_seq % (uint32_t)st->window_size) == (uint32_t)st->group_size);
+     * packet.  Track the position within the group directly instead of
+     * using `seq % window_size`: the 32-bit sequence wrap is not aligned
+     * to the window for most group sizes, which used to misclassify the
+     * parity slot after UINT32_MAX. */
+    int parity_pos = (st->head_off == st->group_size);
 
     if (kind == 1 || kind == 3) {
         /* kind 3 = reconstructed from parity.  Propagate that to callers so
@@ -134,6 +138,7 @@ static void emit_head_slot(FecRxState *st, FecRxEmitCb emit, void *ud) {
 
     st->slot_kind[idx] = 0;
     st->head_idx       = (st->head_idx + 1) % st->window_size;
+    st->head_off       = (st->head_off + 1) % st->window_size;
     st->head_seq++;
 }
 
@@ -194,10 +199,15 @@ void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_sa
 
     if (!st->started) {
         /* Establish head_seq at the start of the group containing this
-         * packet so window alignment is well-defined. */
-        uint32_t group_first = seq - (seq % (uint32_t)st->window_size);
+         * packet so window alignment is well-defined.  If the first packet
+         * is a parity packet its position is known directly, independent of
+         * any sequence-wrap modulo alignment. */
+        uint32_t group_first = is_parity
+                                   ? (uint32_t)(seq - (uint32_t)st->group_size)
+                                   : (seq - (seq % (uint32_t)st->window_size));
         st->head_seq         = group_first;
         st->head_idx         = 0;
+        st->head_off         = 0;
         memset(st->slot_kind, 0, (size_t)st->window_size);
         st->started = 1;
     }
@@ -211,9 +221,12 @@ void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_sa
     if (sdiff < -(int32_t)(st->window_size * 4)) {
         fec_rx_flush(st, emit, ud);
         fec_rx_reset(st);
-        uint32_t group_first = seq - (seq % (uint32_t)st->window_size);
+        uint32_t group_first = is_parity
+                                   ? (uint32_t)(seq - (uint32_t)st->group_size)
+                                   : (seq - (seq % (uint32_t)st->window_size));
         st->head_seq         = group_first;
         st->head_idx         = 0;
+        st->head_off         = 0;
         st->started          = 1;
         sdiff                = (int32_t)(seq - st->head_seq);
     }
@@ -226,9 +239,12 @@ void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_sa
     if (sdiff > (int32_t)(st->window_size * 4096)) {
         fec_rx_flush(st, emit, ud);
         fec_rx_reset(st);
-        uint32_t group_first = seq - (seq % (uint32_t)st->window_size);
+        uint32_t group_first = is_parity
+                                   ? (uint32_t)(seq - (uint32_t)st->group_size)
+                                   : (seq - (seq % (uint32_t)st->window_size));
         st->head_seq         = group_first;
         st->head_idx         = 0;
+        st->head_off         = 0;
         st->started          = 1;
         sdiff                = (int32_t)(seq - st->head_seq);
     }

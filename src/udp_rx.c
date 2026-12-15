@@ -50,7 +50,7 @@ static void set_socket_rcvbuf(ulllas_socket_t s) {
 }
 
 int udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, const char *mcast_addr,
-                      const char *iface_addr, bool multicast, int channels, int bit_depth,
+                      const char *iface_addr, bool multicast, int sample_rate, int channels, int bit_depth,
                       int max_samples_per_packet) {
     init_winsock();
     memset(rx, 0, sizeof(*rx));
@@ -58,6 +58,7 @@ int udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, con
 
     rx->channels               = channels;
     rx->bit_depth              = bit_depth;
+    rx->sample_rate            = sample_rate;
     rx->max_samples_per_packet = max_samples_per_packet;
 
     rx->packet_buf_size = ULLLAS_MTU_PAYLOAD + 64; /* slack */
@@ -194,6 +195,11 @@ int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_p
          * any large discrepancy through the loss counters instead. */
         return 0;
     }
+    /* Reject packets whose format differs from the receiver configuration.
+     * Decoding with the configured sample rate / bit depth would silently
+     * misinterpret the payload (or mis-time it) instead of failing cleanly. */
+    if ((int)hdr.sample_rate != rx->sample_rate) return 0;
+    if ((int)hdr.bit_depth != rx->bit_depth) return 0;
 
     /* Reject malformed/truncated packets before they reach the DSP path.
      * Without this a forged header can announce a huge sample count and

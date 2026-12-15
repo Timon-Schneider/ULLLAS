@@ -69,6 +69,7 @@ typedef struct {
 
     uint32_t head_seq; /* seq of the oldest slot (slot 0) */
     int      head_idx; /* slot index of head (rotates) */
+    int      head_off; /* offset of head within its FEC group (0..N) */
     int      started;  /* whether head_seq is meaningful yet */
     uint32_t max_seq_seen; /* highest seq observed, for a clean shutdown flush */
     int      have_max_seq;

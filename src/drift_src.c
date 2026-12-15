@@ -1,12 +1,14 @@
 #include "drift_src.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 
-#define LANCZOS_A 4
-
-static float coeff[DRIFT_SRC_SUBPH][DRIFT_SRC_TAPS];
-static int   coeff_ready = 0;
+/* 16-tap Blackman-Harris windowed sinc interpolator.  The table includes
+ * one extra phase (SUBPH) at exactly t=1.0 so adjacent phases can be
+ * linearly interpolated; this keeps fractional-delay error far below the
+ * test SNR gates while still being cheap in the audio callback. */
+static double coeff[DRIFT_SRC_SUBPH + 1][DRIFT_SRC_TAPS];
+static int    coeff_ready = 0;
 
 static double sinc_pi(double x)
 {
@@ -15,33 +17,36 @@ static double sinc_pi(double x)
     return sin(px) / px;
 }
 
-static double lanczos_kernel(double x, int a)
+static double bh_window(double z)
 {
-    double ax = fabs(x);
-    if (ax >= (double)a) return 0.0;
-    if (ax < 1e-12) return 1.0;
-    return sinc_pi(x) * sinc_pi(x / (double)a);
+    /* z = d / (TAPS/2), |z| <= 1.  Blackman-Harris (4-term). */
+    const double pi = 3.14159265358979323846;
+    return 0.35875 + 0.48829 * cos(pi * z) + 0.14128 * cos(2.0 * pi * z) +
+           0.01168 * cos(3.0 * pi * z);
 }
 
 static void ensure_coeff(void)
 {
     if (coeff_ready) return;
-    int leftmost = DRIFT_SRC_TAPS / 2 - 1;
-    for (int s = 0; s < DRIFT_SRC_SUBPH; s++) {
-        double t   = (double)s / DRIFT_SRC_SUBPH;
+    const int    left = DRIFT_SRC_TAPS / 2 - 1;
+    const double half = (double)(DRIFT_SRC_TAPS / 2);
+    for (int s = 0; s <= DRIFT_SRC_SUBPH; s++) {
+        double t   = (double)s / (double)DRIFT_SRC_SUBPH;
         double sum = 0.0;
         for (int k = 0; k < DRIFT_SRC_TAPS; k++) {
-            int    offset = k - leftmost;
-            double d      = t - (double)offset;
-            double w      = lanczos_kernel(d, LANCZOS_A);
-            coeff[s][k] = (float)w;
+            double offset = (double)(k - left);
+            double d      = t - offset;
+            double w      = 0.0;
+            if (fabs(d) < half) {
+                w = sinc_pi(d) * bh_window(d / half);
+            }
+            coeff[s][k] = w;
             sum += w;
         }
-        if (sum > 1e-12) {
-            for (int k = 0; k < DRIFT_SRC_TAPS; k++)
-                coeff[s][k] /= (float)sum;
+        if (fabs(sum) > 1e-12) {
+            for (int k = 0; k < DRIFT_SRC_TAPS; k++) coeff[s][k] /= sum;
         } else {
-            coeff[s][leftmost] = 1.0f;
+            coeff[s][left] = 1.0;
         }
     }
     coeff_ready = 1;
@@ -58,10 +63,11 @@ void drift_src_init(DriftSrc *s, int channels)
 {
     ensure_coeff();
     size_t cap = next_pow2((size_t)DRIFT_SRC_FIFO);
-    s->buf = (int32_t *)calloc(cap * (size_t)channels, sizeof(int32_t));
-    s->mask     = cap - 1;
-    s->channels = channels;
-    s->ratio    = 1.0;
+    memset(s, 0, sizeof(*s));
+    s->buf       = (int32_t *)calloc(cap * (size_t)(channels > 0 ? channels : 1), sizeof(int32_t));
+    s->mask      = cap - 1;
+    s->channels  = channels;
+    s->ratio     = 1.0;
     s->write_idx = 0;
     s->read_idx  = 0;
     s->read_frac = 0.0;
@@ -84,19 +90,19 @@ void drift_src_reset(DriftSrc *s)
 
 void drift_src_set_ratio(DriftSrc *s, double ratio)
 {
+    if (!(ratio > 0.0)) ratio = 1.0;
     s->ratio = ratio;
 }
 
 void drift_src_push(DriftSrc *s, const int32_t *interleaved, size_t frames)
 {
-    if (frames == 0) return;
+    if (!s || !s->buf || !interleaved || frames == 0) return;
     int      ch  = s->channels;
+    if (ch <= 0) return;
     size_t   cap = s->mask + 1;
     size_t   w   = s->write_idx;
 
-    /* Belt-and-braces: never write past the read cursor even if the
-     * caller pushes more than the FIFO can hold. Excess (newest) frames
-     * are dropped. With correct accounting upstream this never trips. */
+    /* Never overwrite unread frames. */
     size_t space = (s->avail < cap) ? (cap - s->avail) : 0;
     if (frames > space) frames = space;
     if (frames == 0) return;
@@ -114,7 +120,16 @@ void drift_src_push(DriftSrc *s, const int32_t *interleaved, size_t frames)
 
 size_t drift_src_avail(const DriftSrc *s)
 {
-    return s->avail;
+    return s ? s->avail : 0;
+}
+
+size_t drift_src_input_needed(const DriftSrc *s, size_t out_frames)
+{
+    if (!s) return 0;
+    double step = (s->ratio > 0.0) ? (1.0 / s->ratio) : 1.0;
+    double need = (double)DRIFT_SRC_TAPS + s->read_frac + (double)out_frames * step + 1.0;
+    size_t n    = (size_t)ceil(need);
+    return n;
 }
 
 static inline int32_t clamp32(double v)
@@ -124,29 +139,57 @@ static inline int32_t clamp32(double v)
     return (int32_t)v;
 }
 
+static size_t process_passthrough(DriftSrc *s,
+                                  int32_t * const *planar_out, size_t out_frames,
+                                  size_t *produced)
+{
+    int    ch = s->channels;
+    size_t n  = out_frames;
+    if (n > s->avail) n = s->avail;
+    size_t cap = s->mask + 1;
+    size_t ridx = s->read_idx;
+
+    for (size_t k = 0; k < n; k++) {
+        size_t ri = (ridx + k) & s->mask;
+        for (int c = 0; c < ch; c++) {
+            planar_out[c][k] = s->buf[ri * (size_t)ch + c];
+        }
+    }
+    for (int c = 0; c < ch; c++) {
+        if (n < out_frames) {
+            memset(planar_out[c] + n, 0, (out_frames - n) * sizeof(int32_t));
+        }
+    }
+    (void)cap;
+    s->read_idx  = (ridx + n) & s->mask;
+    s->avail    -= n;
+    s->read_frac = 0.0;
+    if (produced) *produced = n;
+    return n;
+}
+
 size_t drift_src_process(DriftSrc *s,
                          int32_t * const *planar_out, size_t out_frames,
                          size_t *produced)
 {
-    int    ch    = s->channels;
-    double step  = 1.0 / s->ratio;
+    int    ch = s->channels;
+    double step = 1.0 / s->ratio;
 
     if (produced) *produced = 0;
+    if (ch <= 0 || !s->buf) return 0;
+
+    /* Bit-exact passthrough at unity ratio with integer phase.  This makes
+     * the 0 ppm drift-comp path transparent (bit-exact for 24/32-bit). */
+    if (s->ratio == 1.0 && s->read_frac == 0.0) {
+        return process_passthrough(s, planar_out, out_frames, produced);
+    }
 
     if (s->avail < (size_t)DRIFT_SRC_TAPS) {
         for (int c = 0; c < ch; c++)
             memset(planar_out[c], 0, out_frames * sizeof(int32_t));
-        s->read_frac = 0.0;
         return 0;
     }
 
-    /* The taps reach DRIFT_SRC_TAPS/2-1 frames on either side of each
-     * output position and the block spans out_frames * step input
-     * frames, so a full block needs avail >= out_frames*step + TAPS.
-     * Only produce what the FIFO can actually serve and zero-fill the
-     * rest. Producing more would read stale frames past the write
-     * cursor and underflow avail (avail -= consumed), which previously
-     * corrupted the stream permanently after a single ring underrun. */
     size_t allowed   = s->avail - (size_t)DRIFT_SRC_TAPS;
     double max_out_d = ((double)allowed - s->read_frac) / step;
     if (max_out_d < 0.0) max_out_d = 0.0;
@@ -169,17 +212,21 @@ size_t drift_src_process(DriftSrc *s,
         double pos  = s->read_frac + (double)k * step;
         size_t ridx = (size_t)pos;
         double t    = pos - (double)ridx;
+        double sp   = t * (double)DRIFT_SRC_SUBPH;
+        int    s0   = (int)sp;
+        if (s0 < 0) s0 = 0;
+        if (s0 >= DRIFT_SRC_SUBPH) s0 = DRIFT_SRC_SUBPH - 1;
+        int    s1   = s0 + 1;
+        double f    = sp - (double)s0;
+        if (f < 0.0) f = 0.0;
+        if (f > 1.0) f = 1.0;
 
-        int sub = (int)(t * DRIFT_SRC_SUBPH + 0.5);
-        if (sub < 0) sub = 0;
-        if (sub >= DRIFT_SRC_SUBPH) sub = DRIFT_SRC_SUBPH - 1;
-
-        float *w   = coeff[sub];
-        int    si0 = (int)ridx - leftmost;
+        int si0 = (int)ridx - leftmost;
 
         for (int c = 0; c < ch; c++) {
             double v = 0.0;
             for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
+                double w = coeff[s0][tap] * (1.0 - f) + coeff[s1][tap] * f;
                 int    si = si0 + tap;
                 size_t rb_pos;
                 if (si < 0)
@@ -188,7 +235,7 @@ size_t drift_src_process(DriftSrc *s,
                     rb_pos = ((s->read_idx + s->avail - 1) & s->mask);
                 else
                     rb_pos = ((s->read_idx + (size_t)si) & s->mask);
-                v += w[tap] * (double)s->buf[rb_pos * stride + c];
+                v += w * (double)s->buf[rb_pos * stride + (size_t)c];
             }
             planar_out[c][k] = clamp32(v);
         }

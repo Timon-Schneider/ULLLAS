@@ -19,12 +19,19 @@
  * buffer size, capped at 4096 frames). The render callbacks clamp
  * incoming nframes to that cap so they never need to allocate.
  */
+#define COREAUDIO_MAX_CHANNELS 64
+
 struct CoreAudioContext {
     AudioUnit        unit;
     audio_callback_t user_callback;
     void            *user_data;
     int              num_in_ch;
     int              num_out_ch;
+    int              num_phys_in;
+    int              num_phys_out;
+    int              in_map[COREAUDIO_MAX_CHANNELS];       /* stream -> physical */
+    int              out_map[COREAUDIO_MAX_CHANNELS];      /* stream -> physical */
+    int              out_map_inv[COREAUDIO_MAX_CHANNELS];  /* physical -> stream */
     int              buffer_size;
     int              max_scratch_frames;
     unsigned int     sample_rate;
@@ -52,15 +59,16 @@ static bool alloc_all_scratch(CoreAudioContext *ctx, int frames_max) {
     }
 
     if (ctx->num_in_ch > 0) {
-        size_t list_sz      = offsetof(AudioBufferList, mBuffers[ctx->num_in_ch]);
+        int phys_in = ctx->num_phys_in > 0 ? ctx->num_phys_in : ctx->num_in_ch;
+        size_t list_sz      = offsetof(AudioBufferList, mBuffers[phys_in]);
         ctx->input_buf_list = (AudioBufferList *)calloc(1, list_sz);
         if (!ctx->input_buf_list) return false;
 
-        ctx->input_buf_data = (float *)calloc((size_t)ctx->num_in_ch * (size_t)frames_max, sizeof(float));
+        ctx->input_buf_data = (float *)calloc((size_t)phys_in * (size_t)frames_max, sizeof(float));
         if (!ctx->input_buf_data) return false;
 
-        ctx->input_buf_list->mNumberBuffers = ctx->num_in_ch;
-        for (int i = 0; i < ctx->num_in_ch; i++) {
+        ctx->input_buf_list->mNumberBuffers = (UInt32)phys_in;
+        for (int i = 0; i < phys_in; i++) {
             ctx->input_buf_list->mBuffers[i].mNumberChannels = 1;
             ctx->input_buf_list->mBuffers[i].mDataByteSize   = (UInt32)(frames_max * (int)sizeof(float));
             ctx->input_buf_list->mBuffers[i].mData           = ctx->input_buf_data + (size_t)i * (size_t)frames_max;
@@ -90,7 +98,8 @@ static OSStatus input_callback_proc(void *inRefCon,
 
     /* Reset each input AudioBuffer's mDataByteSize because AudioUnitRender
      * adjusts it down to the bytes actually delivered and then back. */
-    for (int i = 0; i < ctx->num_in_ch; i++) {
+    int phys_in = ctx->num_phys_in > 0 ? ctx->num_phys_in : ctx->num_in_ch;
+    for (int i = 0; i < phys_in; i++) {
         ctx->input_buf_list->mBuffers[i].mDataByteSize = inNumberFrames * (UInt32)sizeof(float);
     }
 
@@ -101,7 +110,9 @@ static OSStatus input_callback_proc(void *inRefCon,
     }
 
     for (int ch = 0; ch < ctx->num_in_ch; ch++) {
-        float   *src = (float *)ctx->input_buf_list->mBuffers[ch].mData;
+        int      physical = ctx->in_map[ch];
+        if (physical < 0 || physical >= phys_in) physical = 0;
+        float   *src = (float *)ctx->input_buf_list->mBuffers[physical].mData;
         int32_t *dst = ctx->int32_ptr_scratch[ch];
         for (UInt32 i = 0; i < inNumberFrames; i++) {
             float f = src[i];
@@ -138,11 +149,23 @@ static OSStatus render_callback_proc(void *inRefCon,
 
     ctx->user_callback(NULL, ctx->int32_ptr_scratch, (int)inNumberFrames, ctx->user_data);
 
-    for (int ch = 0; ch < ctx->num_out_ch; ch++) {
-        int32_t *src = ctx->int32_ptr_scratch[ch];
-        float   *dst = (float *)ioData->mBuffers[ch].mData;
-        for (UInt32 i = 0; i < inNumberFrames; i++) {
-            dst[i] = (float)src[i] / 2147483648.0f;
+    int phys_out = ctx->num_phys_out > 0 ? ctx->num_phys_out : ctx->num_out_ch;
+    bool interleaved = (ioData->mNumberBuffers == 1 && ioData->mBuffers[0].mNumberChannels > 1);
+    for (int p = 0; p < phys_out; p++) {
+        int stream_ch = p < COREAUDIO_MAX_CHANNELS ? ctx->out_map_inv[p] : -1;
+        int32_t *src = (stream_ch >= 0 && stream_ch < ctx->num_out_ch)
+                           ? ctx->int32_ptr_scratch[stream_ch] : NULL;
+        if (interleaved) {
+            float *dst = (float *)ioData->mBuffers[0].mData;
+            for (UInt32 i = 0; i < inNumberFrames; i++) {
+                dst[i * (UInt32)phys_out + (UInt32)p] =
+                    src ? (float)src[i] / 2147483648.0f : 0.0f;
+            }
+        } else if (p < (int)ioData->mNumberBuffers) {
+            float *dst = (float *)ioData->mBuffers[p].mData;
+            for (UInt32 i = 0; i < inNumberFrames; i++) {
+                dst[i] = src ? (float)src[i] / 2147483648.0f : 0.0f;
+            }
         }
     }
 
@@ -242,13 +265,54 @@ static AudioDeviceID find_device_by_name(const char *name, bool prefer_input) {
 
 static int coreaudio_init(AudioBackend *ab, const char *device_name,
                            unsigned int sample_rate, int num_in_ch, int num_out_ch,
+                           const int *in_channel_map, const int *out_channel_map,
                            int buffer_size, audio_callback_t cb, void *userdata) {
+    if (num_in_ch < 0 || num_in_ch > COREAUDIO_MAX_CHANNELS ||
+        num_out_ch < 0 || num_out_ch > COREAUDIO_MAX_CHANNELS) {
+        fprintf(stderr, "CoreAudio: channel count out of range\n");
+        return -1;
+    }
     CoreAudioContext *ctx = new (std::nothrow) CoreAudioContext();
     if (!ctx) return -1;
     ab->ctx = ctx;
 
     ctx->num_in_ch          = num_in_ch;
     ctx->num_out_ch         = num_out_ch;
+    ctx->num_phys_in        = num_in_ch;
+    ctx->num_phys_out       = num_out_ch;
+    for (int i = 0; i < COREAUDIO_MAX_CHANNELS; i++) {
+        ctx->in_map[i] = i;
+        ctx->out_map[i] = i;
+        ctx->out_map_inv[i] = -1;
+    }
+    for (int i = 0; i < num_in_ch; i++) {
+        int v = in_channel_map ? in_channel_map[i] : i;
+        if (v < 0 || v >= COREAUDIO_MAX_CHANNELS) {
+            fprintf(stderr, "CoreAudio: input channel %d out of range\n", v);
+            delete ctx; ab->ctx = NULL;
+            return -1;
+        }
+        ctx->in_map[i] = v;
+        if (v + 1 > ctx->num_phys_in) ctx->num_phys_in = v + 1;
+    }
+    ctx->num_phys_out = 0;
+    for (int i = 0; i < num_out_ch; i++) {
+        int v = out_channel_map ? out_channel_map[i] : i;
+        if (v < 0 || v >= COREAUDIO_MAX_CHANNELS) {
+            fprintf(stderr, "CoreAudio: output channel %d out of range\n", v);
+            delete ctx; ab->ctx = NULL;
+            return -1;
+        }
+        ctx->out_map[i] = v;
+        if (ctx->out_map_inv[v] != -1) {
+            fprintf(stderr, "CoreAudio: duplicate output channel %d\n", v);
+            delete ctx; ab->ctx = NULL;
+            return -1;
+        }
+        ctx->out_map_inv[v] = i;
+        if (v + 1 > ctx->num_phys_out) ctx->num_phys_out = v + 1;
+    }
+    if (num_out_ch == 0) ctx->num_phys_out = 0;
     ctx->user_callback      = cb;
     ctx->user_data          = userdata;
     ctx->active             = false;
@@ -353,7 +417,7 @@ static int coreaudio_init(AudioBackend *ab, const char *device_name,
         out_fmt.mBytesPerPacket   = 4;
         out_fmt.mFramesPerPacket  = 1;
         out_fmt.mBytesPerFrame    = 4;
-        out_fmt.mChannelsPerFrame = num_out_ch;
+        out_fmt.mChannelsPerFrame = ctx->num_phys_out > 0 ? ctx->num_phys_out : num_out_ch;
 
         err = AudioUnitSetProperty(ctx->unit, kAudioUnitProperty_StreamFormat,
                                     kAudioUnitScope_Input, 0, &out_fmt, sizeof(out_fmt));
@@ -361,8 +425,6 @@ static int coreaudio_init(AudioBackend *ab, const char *device_name,
             fprintf(stderr, "CoreAudio: using device default output format (err %d)\n", (int)err);
         }
     }
-    int out_ch = is_output ? num_out_ch : (is_input ? num_in_ch : 2);
-
     if (is_input) {
         UInt32 enable = 1;
         err = AudioUnitSetProperty(ctx->unit, kAudioOutputUnitProperty_EnableIO,
@@ -383,7 +445,7 @@ static int coreaudio_init(AudioBackend *ab, const char *device_name,
         fmt.mBytesPerPacket   = 4;
         fmt.mFramesPerPacket  = 1;
         fmt.mBytesPerFrame    = 4;
-        fmt.mChannelsPerFrame = num_in_ch;
+        fmt.mChannelsPerFrame = ctx->num_phys_in > 0 ? ctx->num_phys_in : num_in_ch;
 
         err = AudioUnitSetProperty(ctx->unit, kAudioUnitProperty_StreamFormat,
                                     kAudioUnitScope_Output, 1, &fmt, sizeof(fmt));
@@ -504,7 +566,7 @@ static int coreaudio_init(AudioBackend *ab, const char *device_name,
     }
 
     ab->num_input_channels  = num_in_ch;
-    ab->num_output_channels = out_ch;
+    ab->num_output_channels = is_output ? num_out_ch : 0;
     ab->buffer_size         = ctx->buffer_size;
     ab->sample_rate         = ctx->sample_rate;
 

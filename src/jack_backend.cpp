@@ -25,6 +25,8 @@ struct JackContext {
     int num_in_ch;
     int num_out_ch;
     int buffer_size;
+    std::vector<int> in_map;
+    std::vector<int> out_map;
     bool auto_connect;
     bool active;
 
@@ -96,6 +98,7 @@ static void jack_shutdown_cb(void *arg) {
 
 static int jack_init(AudioBackend *ab, const char *device_name,
                      unsigned int sample_rate, int num_in_ch, int num_out_ch,
+                     const int *in_channel_map, const int *out_channel_map,
                      int buffer_size, audio_callback_t cb, void *userdata) {
     (void)sample_rate;
     (void)buffer_size;
@@ -115,6 +118,12 @@ static int jack_init(AudioBackend *ab, const char *device_name,
     ctx->client        = NULL;
     ctx->num_in_ch     = num_in_ch;
     ctx->num_out_ch    = num_out_ch;
+    ctx->in_map.resize(num_in_ch > 0 ? num_in_ch : 0);
+    ctx->out_map.resize(num_out_ch > 0 ? num_out_ch : 0);
+    for (int i = 0; i < num_in_ch; i++)
+        ctx->in_map[i] = in_channel_map ? in_channel_map[i] : i;
+    for (int i = 0; i < num_out_ch; i++)
+        ctx->out_map[i] = out_channel_map ? out_channel_map[i] : i;
     ctx->user_callback = cb;
     ctx->user_data     = userdata;
     ctx->auto_connect  = true;
@@ -248,8 +257,14 @@ static int jack_start(AudioBackend *ab) {
             if (ports) {
                 int pcount = 0;
                 while (ports[pcount]) pcount++;
-                for (int i = 0; i < ctx->num_in_ch && i < pcount; i++) {
-                    if (jack_connect(ctx->client, ports[i],
+                for (int i = 0; i < ctx->num_in_ch; i++) {
+                    int physical = ctx->in_map[i];
+                    if (physical < 0 || physical >= pcount) {
+                        fprintf(stderr, "JACK: input channel %d is not available (have %d physical ports)\n",
+                                physical, pcount);
+                        continue;
+                    }
+                    if (jack_connect(ctx->client, ports[physical],
                                      jack_port_name(ctx->in_ports[i])) != 0) {
                         fprintf(stderr, "JACK: Failed to auto-connect input %d\n", i);
                     }
@@ -263,10 +278,16 @@ static int jack_start(AudioBackend *ab) {
             if (ports) {
                 int pcount = 0;
                 while (ports[pcount]) pcount++;
-                for (int i = 0; i < ctx->num_out_ch && i < pcount; i++) {
+                for (int i = 0; i < ctx->num_out_ch; i++) {
+                    int physical = ctx->out_map[i];
+                    if (physical < 0 || physical >= pcount) {
+                        fprintf(stderr, "JACK: output channel %d is not available (have %d physical ports)\n",
+                                physical, pcount);
+                        continue;
+                    }
                     if (jack_connect(ctx->client,
                                      jack_port_name(ctx->out_ports[i]),
-                                     ports[i]) != 0) {
+                                     ports[physical]) != 0) {
                         fprintf(stderr, "JACK: Failed to auto-connect output %d\n", i);
                     }
                 }

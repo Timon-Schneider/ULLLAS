@@ -124,7 +124,8 @@ static inline int pcm_header_read(const uint8_t *buf, PcmHeader *h) {
 static inline int pcm_bytes_per_sample(int bit_depth) {
     if (bit_depth == 16) return 2;
     if (bit_depth == 24) return 3;
-    return 4;
+    if (bit_depth == 32) return 4;
+    return 0;
 }
 
 /* Pack from planar (de-interleaved) channel pointers into an interleaved

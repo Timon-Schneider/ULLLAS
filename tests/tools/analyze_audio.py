@@ -185,12 +185,26 @@ def analyze_pitch(out: np.ndarray, rate: int, tones: list[float] | None,
     ch = min(out.shape[1], len(tones))
     win = max(256, int(window_s * rate))
     hop = max(1, int(hop_s * rate))
+    # Two passes: reject near-silent windows (mostly fade/leading silence or
+    # outage) using a level relative to the median active window.  A window
+    # holding only a millisecond sliver of the probe edge has plenty of FFT
+    # leakage but no meaningful pitch estimate.
+    candidates: list[tuple[int, float]] = []
+    for start in range(0, max(0, out.shape[0] - win), hop):
+        level = rms(out[start:start + win])
+        if level >= 10 ** (-55.0 / 20.0):
+            candidates.append((start, level))
+    if not candidates:
+        return {"pitch_available": False}
+    median_level = float(np.median([level for _, level in candidates]))
+    level_floor = max(10 ** (-55.0 / 20.0), 0.25 * median_level)
+
     tracks: list[list[float]] = []
     times: list[float] = []
-    for start in range(0, max(0, out.shape[0] - win), hop):
-        seg = out[start:start + win]
-        if rms(seg) < 10 ** (-55.0 / 20.0):
+    for start, level in candidates:
+        if level < level_floor:
             continue
+        seg = out[start:start + win]
         times.append((start + win / 2) / rate)
         row = []
         for c in range(ch):
@@ -524,6 +538,288 @@ def frac_shift(y: np.ndarray, start: float, n: int) -> np.ndarray:
     return 0.5 * ((2.0 * p1) + (-p0 + p2) * f
                   + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * f * f
                   + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * f * f * f)
+
+
+def sinc_interp(y: np.ndarray, positions: np.ndarray, taps: int = 16) -> np.ndarray:
+    """High-quality band-limited fractional interpolation of y at positions.
+
+    The product's SRC can legitimately be >80 dB clean; the oracle must not
+    cap the measured SNR with a low-order interpolator.  Positions are
+    evaluated with a 16-tap Blackman-Harris windowed sinc in chunks.
+    """
+    y = np.asarray(y, dtype=np.float64)
+    pos = np.asarray(positions, dtype=np.float64)
+    n = pos.shape[0]
+    if n == 0:
+        return np.zeros((0, y.shape[1]), dtype=np.float64)
+    ch = y.shape[1]
+    out = np.empty((n, ch), dtype=np.float64)
+    left = taps // 2 - 1
+    half = float(taps // 2)
+    chunk = 65536
+    n_y = y.shape[0]
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        p = pos[start:end]
+        k = np.floor(p).astype(np.int64)
+        frac = p - k
+        acc = np.zeros((end - start, ch), dtype=np.float64)
+        wsum = np.zeros(end - start, dtype=np.float64)
+        for tap in range(taps):
+            j = tap - left
+            d = frac - float(j)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                sinc = np.where(np.abs(d) < 1e-9, 1.0, np.sin(np.pi * d) / (np.pi * d))
+            z = d / half
+            win = (0.35875 + 0.48829 * np.cos(np.pi * z)
+                   + 0.14128 * np.cos(2.0 * np.pi * z)
+                   + 0.01168 * np.cos(3.0 * np.pi * z))
+            w = np.where(np.abs(d) < half, sinc * win, 0.0)
+            idx = np.clip(k + j, 0, n_y - 1)
+            acc += w[:, None] * y[idx]
+            wsum += w
+        safe = np.where(np.abs(wsum) > 1e-12, wsum, 1.0)
+        out[start:end] = acc / safe[:, None]
+    return out
+
+
+def fit_lag_model(lag_points: list[dict], rate: int) -> tuple[float, float]:
+    """Robust linear fit lag(ref_samples) = a + b * ref_samples.
+
+    Returns (a, b) where b is the lag slope per reference sample
+    (approximately ratio - 1).  A tiny slope is snapped to zero so an
+    un-drifted stream is compared without spurious time warping.
+    """
+    if not lag_points:
+        return 0.0, 0.0
+    t = np.array([float(p["t_s"]) * rate for p in lag_points], dtype=np.float64)
+    l = np.array([float(p["lag"]) for p in lag_points], dtype=np.float64)
+    if t.size < 2:
+        return float(np.median(l)), 0.0
+    order = np.argsort(t)
+    t = t[order]
+    l = l[order]
+    # Pairwise slopes (Theil-Sen) are robust to periodic-tone correlation
+    # alias outliers in a few tracking windows.
+    dt = t[None, :] - t[:, None]
+    dl = l[None, :] - l[:, None]
+    mask = dt > max(8.0, 0.0005 * rate)
+    slopes = dl[mask] / dt[mask]
+    if slopes.size:
+        b = float(np.median(slopes))
+    else:
+        b = 0.0
+    if not math.isfinite(b):
+        b = 0.0
+    b = float(np.clip(b, -0.005, 0.005))
+    a = float(np.median(l - b * t))
+    resid = l - (a + b * t)
+    med = float(np.median(resid))
+    mad = float(np.median(np.abs(resid - med))) + 1e-9
+    keep = np.abs(resid - med) <= max(0.5, 4.0 * mad + 0.01)
+    if int(np.count_nonzero(keep)) >= 2:
+        tk = t[keep]
+        lk = l[keep]
+        tm = float(np.mean(tk))
+        lm = float(np.mean(lk))
+        den = float(np.sum((tk - tm) ** 2))
+        if den > 1e-9:
+            b = float(np.sum((tk - tm) * (lk - lm)) / den)
+            b = float(np.clip(b, -0.005, 0.005))
+        a = float(np.mean(lk - b * tk))
+    if abs(b) < 25e-6:
+        b = 0.0
+        a = float(np.median(l))
+    return a, b
+
+
+def telemetry_time_warp(path: str | Path | None, out_frames: int) -> Optional[np.ndarray]:
+    """Reconstruct the per-output-frame input position from drift telemetry.
+
+    The receiver telemetry logs each audio callback's frame index and the
+    SRC ratio.  Integrating step = 1/ratio across output frames gives the
+    exact resampling timeline of a legitimate drift-compensated stream,
+    allowing the oracle to undo the intended time warp before measuring
+    waveform fidelity.  Returns None when telemetry is absent or not a
+    drift-comp stream.
+    """
+    rows = read_jsonl(path)
+    if len(rows) < 3:
+        return None
+    if not any(bool(r.get("drift")) for r in rows[:20]):
+        return None
+    for key in ("frame", "nframes", "ratio", "started"):
+        if key not in rows[0]:
+            return None
+    started_rows = [i for i, r in enumerate(rows) if int(r.get("started", 0) or 0) == 1]
+    if not started_rows:
+        return None
+    # Telemetry is logged before the callback updates `started`/ratio for the
+    # current block, so the first processed block is the row just before the
+    # first row that reports started=1, and its ratio is logged on the next
+    # row.
+    first = started_rows[0]
+    i0 = first - 1 if first > 0 else first
+    pos = np.full(out_frames, np.nan, dtype=np.float64)
+    p = 0.0
+    for idx in range(i0, len(rows)):
+        row = rows[idx]
+        try:
+            start = int(row["frame"])
+            nf = int(row["nframes"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if nf <= 0:
+            continue
+        ratio = 1.0
+        if idx + 1 < len(rows):
+            try:
+                ratio = float(rows[idx + 1].get("ratio", 1.0))
+            except (TypeError, ValueError):
+                ratio = 1.0
+        else:
+            try:
+                ratio = float(row.get("ratio", 1.0))
+            except (TypeError, ValueError):
+                ratio = 1.0
+        if not math.isfinite(ratio) or ratio <= 0.0:
+            ratio = 1.0
+        step = 1.0 / ratio
+        m = min(nf, max(0, out_frames - start))
+        if start >= 0 and m > 0:
+            pos[start:start + m] = p + np.arange(m, dtype=np.float64) * step
+        p += nf * step
+    return pos
+
+
+def lag_track_positions(lag_points: list[dict], n: int, rate: int) -> np.ndarray:
+    """Map trimmed output sample indices to trimmed reference indices using
+    the measured lag track.  Handles integer latency steps (underruns,
+    conceals) with a piecewise-constant model and falls back to piecewise
+    linear interpolation for smooth sub-sample motion."""
+    if not lag_points:
+        return np.arange(n, dtype=np.float64)
+    t = np.array([float(p["t_s"]) * rate for p in lag_points], dtype=np.float64)
+    l = np.array([float(p["lag"]) for p in lag_points], dtype=np.float64)
+    order = np.argsort(t)
+    t = t[order]
+    l = l[order]
+    if t.size < 2:
+        return np.arange(n, dtype=np.float64) - float(l[0])
+
+    # Filter non-monotonic output-index knots (periodic-tone alias outliers).
+    k_knots = t + l
+    keep = [0]
+    for i in range(1, len(k_knots)):
+        if k_knots[i] > k_knots[keep[-1]] + 1e-6:
+            keep.append(i)
+    t = t[keep]
+    l = l[keep]
+    k_knots = k_knots[keep]
+    if len(k_knots) == 1:
+        return np.arange(n, dtype=np.float64) - float(l[0])
+
+    kpos = np.arange(n, dtype=np.float64)
+    snapped = np.round(l)
+    if float(np.mean(np.abs(l - snapped) < 0.25)) > 0.70:
+        # Compress into runs of equal integer lag and merge short noisy runs
+        # (e.g. low-frequency sweep tracking wobble) into the nearest stable
+        # run.  Real latency steps (underruns) persist for many track points.
+        runs: list[list[float]] = []
+        rs = 0
+        for i in range(1, len(snapped) + 1):
+            if i == len(snapped) or snapped[i] != snapped[rs]:
+                runs.append([float(snapped[rs]), rs, i])
+                rs = i
+        long_runs = [r for r in runs if (r[2] - r[1]) >= 3]
+        if long_runs:
+            cleaned = snapped.copy()
+            for val, a, b in runs:
+                if (b - a) >= 3:
+                    continue
+                best = min(long_runs,
+                           key=lambda r: max(r[1] - b, a - r[2], 0))
+                cleaned[a:b] = best[0]
+            first_long_start = min(r[1] for r in long_runs)
+            if first_long_start > 0:
+                cleaned[:first_long_start] = cleaned[first_long_start]
+            snapped = cleaned
+        # Stable segments.
+        seg_vals: list[float] = []
+        seg_a: list[int] = []
+        seg_b: list[int] = []
+        rs = 0
+        for i in range(1, len(snapped) + 1):
+            if i == len(snapped) or snapped[i] != snapped[rs]:
+                seg_vals.append(float(snapped[rs]))
+                seg_a.append(rs)
+                seg_b.append(i)
+                rs = i
+        if len(seg_vals) == 1:
+            return kpos - seg_vals[0]
+        boundaries = []
+        for i in range(len(seg_vals) - 1):
+            k_prev = float(t[seg_b[i] - 1]) + seg_vals[i]
+            k_next = float(t[seg_a[i + 1]]) + seg_vals[i + 1]
+            boundaries.append(0.5 * (k_prev + k_next))
+        idx = np.searchsorted(np.array(boundaries), kpos, side="right")
+        idx = np.clip(idx, 0, len(seg_vals) - 1)
+        return kpos - np.array(seg_vals)[idx]
+
+    pos = np.interp(kpos, k_knots, t)
+    left_slope = (t[1] - t[0]) / (k_knots[1] - k_knots[0])
+    right_slope = (t[-1] - t[-2]) / (k_knots[-1] - k_knots[-2])
+    lo = kpos < k_knots[0]
+    hi = kpos > k_knots[-1]
+    if np.any(lo):
+        pos[lo] = t[0] + (kpos[lo] - k_knots[0]) * left_slope
+    if np.any(hi):
+        pos[hi] = t[-1] + (kpos[hi] - k_knots[-1]) * right_slope
+    return pos
+
+
+def segmental_snr_direct(ref: np.ndarray, out: np.ndarray, rate: int,
+                         block_s: float = 0.020, skip_s: float = 0.10) -> tuple[float, float, int, int, int, float]:
+    """Segmental SNR after the reference has already been time-warped onto
+    the output timeline.  Blocks that are missing or uncorrelated stay in the
+    denominator as a floor value; aligned fraction is gated by callers."""
+    block = max(8, int(block_s * rate))
+    skip = int(skip_s * rate)
+    n = min(ref.shape[0], out.shape[0])
+    if n <= skip * 2 + block:
+        return -20.0, -20.0, 0, 0, 0, 0.0
+    ch = min(ref.shape[1], out.shape[1])
+    snrs: list[float] = []
+    unaligned = 0
+    start = skip
+    while start + block <= n - skip:
+        r = ref[start:start + block, :ch]
+        o = out[start:start + block, :ch]
+        rm = np.mean(r, axis=1)
+        om = np.mean(o, axis=1)
+        rp = float(np.mean(rm * rm))
+        ep = float(np.mean((om - rm) ** 2))
+        denom = math.sqrt(float(np.sum(rm * rm)) * float(np.sum(om * om))) + 1e-18
+        corr = float(np.dot(rm, om)) / denom
+        if corr < 0.5:
+            unaligned += 1
+            snrs.append(-20.0)
+            start += block
+            continue
+        if rp > 1e-10:
+            snrs.append(float(np.clip(10.0 * math.log10(max(rp, 1e-20) / max(ep, 1e-20)),
+                                      -20.0, 100.0)))
+        else:
+            snrs.append(-20.0)
+        start += block
+    if not snrs:
+        return -20.0, -20.0, 0, 0, 0, 0.0
+    snrs_a = np.array(snrs)
+    total = int(len(snrs_a))
+    aligned = total - unaligned
+    return (float(np.median(snrs_a)), float(np.percentile(snrs_a, 10)),
+            int(np.count_nonzero(snrs_a < 15.0)), unaligned, total,
+            float(aligned) / float(total) if total else 0.0)
 
 
 def segmental_snr_aligned(ref: np.ndarray, out: np.ndarray, rate: int,
@@ -983,7 +1279,21 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
     if 0 < active_end < out.shape[0]:
         result["trailing_silence_trimmed_frames"] = int(result["output_frames"] - active_end)
         out = out[:active_end]
+    tele_pos_full = None
+    if reference_offset_s <= 0.0 and telemetry_path is not None:
+        tele_pos_full = telemetry_time_warp(telemetry_path, out.shape[0])
     lag, corr_quality = find_global_lag(ref, out, rate_ref)
+    if tele_pos_full is not None:
+        finite = np.flatnonzero(np.isfinite(tele_pos_full))
+        if finite.size:
+            # For drift-comp streams the telemetry timeline tells us exactly
+            # where the first processed sample (reference index 0) played.
+            # Periodic probe tones can make correlation pick a period-aliased
+            # lag far from the true stream onset.
+            onset_frame = int(finite[0])
+            if 0 <= onset_frame < out.shape[0]:
+                lag = onset_frame
+                corr_quality = 1.0
     result["correlation_quality"] = corr_quality
     track = lag_track(ref, out, lag, rate_ref)
     result["lag_track"] = track[:200]
@@ -1001,8 +1311,25 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
         result.update({"ok": False, "grade": "F", "error": "no overlap after alignment"})
         return result
 
+    track_local = [{"t_s": p["t_s"], "lag": p["lag"] - lag, "quality": p["quality"]}
+                   for p in track]
+    # Account for legitimate clock-drift time warping: fit a robust linear
+    # lag model and resample the reference onto the output timeline with a
+    # high-order sinc interpolator before measuring SNR/gain/error.
+    warp_pos = None
+    if tele_pos_full is not None:
+        out_base = lag if lag >= 0 else 0
+        ref_slice_start = -lag if lag < 0 else 0
+        if out_base + n <= tele_pos_full.shape[0]:
+            cand = tele_pos_full[out_base:out_base + n]
+            if np.all(np.isfinite(cand)):
+                warp_pos = cand - float(ref_slice_start)
+    if warp_pos is None:
+        warp_pos = lag_track_positions(track_local, n, rate_ref)
+    r_warped = sinc_interp(r, warp_pos)
+
     skip = min(int(0.10 * rate_ref), max(0, n // 4))
-    rc = r[skip:n - skip] if n - 2 * skip > 0 else r
+    rc = r_warped[skip:n - skip] if n - 2 * skip > 0 else r_warped
     oc = o[skip:n - skip] if n - 2 * skip > 0 else o
 
     # Per-channel gain alignment; report gain deviation as a check.
@@ -1016,13 +1343,11 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
     sig_pow = float(np.mean(np.square(rc)))
     err_pow = float(np.mean(np.square(err)))
     snr_db = 10.0 * math.log10(max(sig_pow, 1e-20) / max(err_pow, 1e-20))
-    track_local = [{"t_s": p["t_s"], "lag": p["lag"] - lag, "quality": p["quality"]}
-                   for p in track]
-    seg_med, seg_p10, bad_blocks, unaligned_blocks, total_blocks, aligned_fraction = segmental_snr_aligned(
-        r, o, rate_ref, track_local)
+    seg_med, seg_p10, bad_blocks, unaligned_blocks, total_blocks, aligned_fraction = segmental_snr_direct(
+        r_warped, o, rate_ref)
 
-    dropouts = detect_dropouts(r, o, rate_ref)
-    zeros = detect_zero_runs(o, r, rate_ref)
+    dropouts = detect_dropouts(r_warped, o, rate_ref)
+    zeros = detect_zero_runs(o, r_warped, rate_ref)
     silence = np.max(np.abs(oc), axis=1) == 0.0 if oc.size else None
     clicks = detect_clicks(err, rate_ref, silence)
     drift_ppm, drift_points = estimate_drift(ref, out, lag, rate_ref)

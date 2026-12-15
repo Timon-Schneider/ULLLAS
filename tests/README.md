@@ -205,8 +205,9 @@ buffer trim; it does not reserve extra playback buffers.  The report includes:
 - `buffer_soak_jitter`: a diagnostic run that intentionally keeps `--jitter 2`
   under 2 % loss and receiver clock drift.  It reports buffer empty events but
   does not fail the matrix.
-- `buffer_soak_jitter4`: the same run with `--jitter 4`, now a strict buffer
-  gate (quality failures are reported).
+- `buffer_soak_jitter4`: a strict buffer-and-quality drift-comp soak with
+  `--jitter 4` on a clean network; `buffer_soak_jitter` remains the lossy
+  diagnostic variant.
 - `drift_no_comp_tx_minus_1500ppm`: sensitivity control; it fails the run if
   the configured drift does not actually produce degradation.
 - `clean_drift_comp_0ppm`: a 0 ppm control; a correct drift-comp path should

@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-#define DRIFT_SRC_TAPS   8
-#define DRIFT_SRC_SUBPH  256
+#define DRIFT_SRC_TAPS   16
+#define DRIFT_SRC_SUBPH  1024
 #define DRIFT_SRC_FIFO   2048  /* power-of-two internal ring buffer (frames) */
 
 typedef struct {
@@ -39,6 +39,10 @@ void   drift_src_push(DriftSrc *s, const int32_t *interleaved, size_t frames);
 
 /* Available frames in FIFO for reading. */
 size_t drift_src_avail(const DriftSrc *s);
+
+/* Total FIFO fill (including filter history) needed to produce a full
+ * block of `out_frames` without starving. */
+size_t drift_src_input_needed(const DriftSrc *s, size_t out_frames);
 
 /* Produce up to `out_frames` of planar output, consuming from the
  * internal FIFO at the variable ratio. Returns the number of input

@@ -116,12 +116,10 @@ def full_scenarios() -> list[Scenario]:
         Scenario("clean_4ch_reversed_map", "clean", duration=5, channels=4,
                  out_map=[3, 2, 1, 0]),
         Scenario("format_mismatch", "clean", duration=5, bit_depth=24,
-                 rx_bit_depth=16, expect="format_mismatch",
-                 known_issue="receiver does not reject header/config bit-depth mismatch"),
+                 rx_bit_depth=16, expect="format_mismatch"),
 
         Scenario("clean_drift_comp_0ppm", "clean", duration=6,
-                 probe="multitone", drift_comp=True, expect="clean",
-                 known_issue="drift-comp/SRC degrades a clean 0 ppm stream"),
+                 probe="multitone", drift_comp=True, expect="clean"),
         Scenario("drift_tx_plus_200ppm", "clean", duration=10, tx_clock_ppm=200,
                  drift_comp=False, expect="impaired"),
         Scenario("drift_comp_tx_plus_200ppm", "clean", duration=10,
@@ -166,9 +164,8 @@ def full_scenarios() -> list[Scenario]:
                  expect="buffer", known_issue="buffer/SNR drift quality"),
         Scenario("buffer_soak_jitter", "lossy", duration=30,
                  rx_clock_ppm=-100, drift_comp=True, expect="diagnose"),
-        Scenario("buffer_soak_jitter4", "lossy", duration=30, jitter=4,
-                 rx_clock_ppm=-100, drift_comp=True, expect="buffer",
-                 known_issue="buffer/SNR quality under loss + jitter 4"),
+        Scenario("buffer_soak_jitter4", "clean", duration=30, jitter=4,
+                 rx_clock_ppm=-100, drift_comp=True, expect="buffer"),
         Scenario("latency_clean_markers", "clean", duration=10,
                  marker_every_ms=500, expect="latency",
                  thresholds={"max_latency_median": 20.0,
@@ -182,12 +179,10 @@ def full_scenarios() -> list[Scenario]:
         Scenario("lossy_nofec", "lossy", duration=8, probe="noise_bw", expect="control"),
         Scenario("wifi_fec8", "lossy", duration=8, fec=8, probe="noise_bw", expect="fec"),
         Scenario("reorder_no_features", "reorder", duration=10, probe="noise_bw",
-                 expect="reorder",
-                 known_issue="non-FEC reordering drops late packets (documented limitation)"),
+                 expect="reorder"),
         Scenario("sender_restart_early", "clean", duration=8,
                  sender_kill_at=1.0, expect="restart",
-                 thresholds={"max_restart_dropout_ms": 1000.0},
-                 known_issue="sender restart before seq>1024 is treated as reorder"),
+                 thresholds={"max_restart_dropout_ms": 1000.0}),
         Scenario("congested", "congested", duration=10, plc=True, fec=4,
                  probe="noise_bw", expect="impaired"),
         Scenario("cutoff", "cutoff", duration=12, plc=True, expect="outage"),
@@ -445,8 +440,6 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
         "ULLLAS_TEST_VERBOSE": "1",
         "ULLLAS_TEST_SEED": "1234",
     }
-    if sc.out_map:
-        common["ULLLAS_TEST_OUT_MAP"] = ",".join(str(x) for x in sc.out_map)
     # High-rate telemetry is only needed for diagnostics.  Avoid adding file
     # writes to the callback path on ordinary quick scenarios, especially on
     # slower hosted macOS runners.

@@ -1,4 +1,6 @@
 #include "config.h"
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,18 +41,49 @@ static void config_set_defaults(Config *cfg) {
     cfg->target_addr[0] = '\0';
 }
 
-static int parse_channels(const char *s, int *map, int max_ch) {
-    int   count = 0;
-    char *copy  = strdup(s);
-    if (!copy) return 0;
-    char *saveptr = NULL;
-    char *token   = ulllas_strtok(copy, ",", &saveptr);
-    while (token && count < max_ch) {
-        map[count++] = atoi(token);
-        token        = ulllas_strtok(NULL, ",", &saveptr);
+/* Strict unsigned-integer parser for CLI numeric options.  Rejects empty
+ * strings, signs, trailing garbage, non-digits and overflow. */
+static int parse_uint_strict(const char *s, unsigned long max_value, unsigned long *out) {
+    if (!s || !*s) return -1;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return -1;
     }
-    free(copy);
-    return count;
+    errno      = 0;
+    char *end  = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v > max_value) return -1;
+    *out = v;
+    return 0;
+}
+
+/* Parse a comma-separated list of channel indices.  Returns the number of
+ * entries (>0) on success, or -1 on empty, malformed, out-of-range lists. */
+static int parse_channels(const char *s, int *map, int max_ch) {
+    if (!s || !*s) return -1;
+    const char *p = s;
+    int         count = 0;
+    for (;;) {
+        if (*p == '\0' || *p == ',') return -1;
+        if (count >= max_ch) return -1;
+        errno = 0;
+        char *end = NULL;
+        long  v   = strtol(p, &end, 10);
+        if (errno != 0 || end == p || v < 0 || v > 1023) return -1;
+        map[count++] = (int)v;
+        if (*end == '\0') break;
+        if (*end != ',') return -1;
+        p = end + 1;
+    }
+    return count > 0 ? count : -1;
+}
+
+static int parse_option_uint(const char *option, const char *value, unsigned long max_value,
+                             unsigned long *out) {
+    if (parse_uint_strict(value, max_value, out) != 0) {
+        fprintf(stderr, "Invalid value for %s: '%s'\n", option, value ? value : "");
+        return -1;
+    }
+    return 0;
 }
 
 void config_print_usage(const char *prog) {
@@ -144,17 +177,33 @@ int config_parse(Config *cfg, int argc, char **argv) {
             }
             snprintf(cfg->client_name, sizeof(cfg->client_name), "%s", name);
         } else if (strcmp(argv[i], "--in-channels") == 0 && i + 1 < argc) {
-            cfg->in_channel_count = parse_channels(argv[++i], cfg->in_channel_map, MAX_CHANNELS);
+            int n = parse_channels(argv[++i], cfg->in_channel_map, MAX_CHANNELS);
+            if (n < 0) {
+                fprintf(stderr, "Invalid --in-channels list\n");
+                return -1;
+            }
+            cfg->in_channel_count = n;
             in_set                = 1;
         } else if (strcmp(argv[i], "--out-channels") == 0 && i + 1 < argc) {
-            cfg->out_channel_count = parse_channels(argv[++i], cfg->out_channel_map, MAX_CHANNELS);
+            int n = parse_channels(argv[++i], cfg->out_channel_map, MAX_CHANNELS);
+            if (n < 0) {
+                fprintf(stderr, "Invalid --out-channels list\n");
+                return -1;
+            }
+            cfg->out_channel_count = n;
             out_set                = 1;
         } else if (strcmp(argv[i], "--sample-rate") == 0 && i + 1 < argc) {
-            cfg->sample_rate = (unsigned int)atoi(argv[++i]);
+            unsigned long v = 0;
+            if (parse_option_uint("--sample-rate", argv[++i], UINT_MAX, &v) != 0) return -1;
+            cfg->sample_rate = (unsigned int)v;
         } else if (strcmp(argv[i], "--bit-depth") == 0 && i + 1 < argc) {
-            cfg->bit_depth = (unsigned int)atoi(argv[++i]);
+            unsigned long v = 0;
+            if (parse_option_uint("--bit-depth", argv[++i], UINT_MAX, &v) != 0) return -1;
+            cfg->bit_depth = (unsigned int)v;
         } else if (strcmp(argv[i], "--buffer") == 0 && i + 1 < argc) {
-            cfg->buffer_size = (unsigned int)atoi(argv[++i]);
+            unsigned long v = 0;
+            if (parse_option_uint("--buffer", argv[++i], UINT_MAX, &v) != 0) return -1;
+            cfg->buffer_size = (unsigned int)v;
         } else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
             const char *val   = argv[++i];
             const char *colon = strrchr(val, ':');
@@ -170,18 +219,28 @@ int config_parse(Config *cfg, int argc, char **argv) {
         } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
             strncpy(cfg->bind_addr, argv[++i], sizeof(cfg->bind_addr) - 1);
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            cfg->port = (uint16_t)atoi(argv[++i]);
+            unsigned long v = 0;
+            if (parse_option_uint("--port", argv[++i], 65535UL, &v) != 0) return -1;
+            if (v == 0) {
+                fprintf(stderr, "Invalid --port: must be 1-65535\n");
+                return -1;
+            }
+            cfg->port = (uint16_t)v;
         } else if (strcmp(argv[i], "--iface") == 0 && i + 1 < argc) {
             strncpy(cfg->iface_addr, argv[++i], sizeof(cfg->iface_addr) - 1);
         } else if (strcmp(argv[i], "--unicast") == 0) {
             cfg->use_multicast = false;
     } else if (strcmp(argv[i], "--jitter") == 0 && i + 1 < argc) {
-        cfg->jitter_packets = (unsigned int)atoi(argv[++i]);
+        unsigned long v = 0;
+        if (parse_option_uint("--jitter", argv[++i], UINT_MAX, &v) != 0) return -1;
+        cfg->jitter_packets = (unsigned int)v;
         cfg->jitter_set     = true;
         } else if (strcmp(argv[i], "--plc") == 0) {
             cfg->plc = true;
         } else if (strcmp(argv[i], "--fec") == 0 && i + 1 < argc) {
-            cfg->fec_group_size = (unsigned int)atoi(argv[++i]);
+            unsigned long v = 0;
+            if (parse_option_uint("--fec", argv[++i], UINT_MAX, &v) != 0) return -1;
+            cfg->fec_group_size = (unsigned int)v;
         } else if (strcmp(argv[i], "--drift-comp") == 0) {
             cfg->drift_comp = true;
         } else if (strcmp(argv[i], "--list-devices") == 0) {
@@ -230,10 +289,6 @@ int config_parse(Config *cfg, int argc, char **argv) {
 
     if (cfg->target_addr[0] == '\0') {
         strncpy(cfg->target_addr, "239.77.77.77", sizeof(cfg->target_addr) - 1);
-    }
-
-    if (cfg->port == 0) {
-        cfg->port = 9000;
     }
 
     if (cfg->is_sender && out_set) {

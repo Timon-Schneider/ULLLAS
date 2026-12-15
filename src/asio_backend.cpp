@@ -26,6 +26,8 @@ struct AsioContext {
     double sampleRate;
     int num_in_ch;
     int num_out_ch;
+    std::vector<int> in_map;
+    std::vector<int> out_map;
     int *in_sample_types;
     int *out_sample_types;
     HWND hwnd;
@@ -156,6 +158,7 @@ static ASIOTime *asioBufferSwitchTimeInfo(ASIOTime *timeInfo, long index, ASIOBo
 
 static int asio_init(AudioBackend *ab, const char *device_name,
                      unsigned int sample_rate, int num_in_ch, int num_out_ch,
+                     const int *in_channel_map, const int *out_channel_map,
                      int buffer_size, audio_callback_t cb, void *userdata) {
     AsioContext *ctx = new AsioContext();
     if (!ctx) return -1;
@@ -181,6 +184,12 @@ static int asio_init(AudioBackend *ab, const char *device_name,
     ctx->user_callback = cb;
     ctx->user_data     = userdata;
     ctx->sampleRate    = (double)sample_rate;
+    ctx->in_map.resize(num_in_ch > 0 ? num_in_ch : 0);
+    ctx->out_map.resize(num_out_ch > 0 ? num_out_ch : 0);
+    for (int i = 0; i < num_in_ch; i++)
+        ctx->in_map[i] = in_channel_map ? in_channel_map[i] : i;
+    for (int i = 0; i < num_out_ch; i++)
+        ctx->out_map[i] = out_channel_map ? out_channel_map[i] : i;
 
     ctx->hwnd = CreateWindowA("STATIC", "ULLLAS", WS_POPUP, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -237,7 +246,14 @@ static int asio_init(AudioBackend *ab, const char *device_name,
     ctx->totalInputs  = totalIn;
     ctx->totalOutputs = totalOut;
 
-    if (num_in_ch > totalIn || num_out_ch > totalOut) {
+    bool channels_ok = (num_in_ch <= totalIn && num_out_ch <= totalOut);
+    for (int i = 0; i < num_in_ch && channels_ok; i++) {
+        if (ctx->in_map[i] < 0 || ctx->in_map[i] >= totalIn) channels_ok = false;
+    }
+    for (int i = 0; i < num_out_ch && channels_ok; i++) {
+        if (ctx->out_map[i] < 0 || ctx->out_map[i] >= totalOut) channels_ok = false;
+    }
+    if (!channels_ok) {
         fprintf(stderr, "ASIO: Not enough channels (in:%ld/%d out:%ld/%d)\n",
                 totalIn, num_in_ch, totalOut, num_out_ch);
         ASIOExit(); asioDrivers->removeCurrentDriver();
@@ -263,12 +279,12 @@ static int asio_init(AudioBackend *ab, const char *device_name,
 
     for (int i = 0; i < num_in_ch; i++) {
         ctx->bufferInfos[i].isInput = ASIOTrue;
-        ctx->bufferInfos[i].channelNum = i;
+        ctx->bufferInfos[i].channelNum = ctx->in_map[i];
     }
     for (int i = 0; i < num_out_ch; i++) {
         int idx = num_in_ch + i;
         ctx->bufferInfos[idx].isInput = ASIOFalse;
-        ctx->bufferInfos[idx].channelNum = i;
+        ctx->bufferInfos[idx].channelNum = ctx->out_map[i];
     }
 
     memset(&ctx->callbacks, 0, sizeof(ctx->callbacks));
@@ -295,14 +311,14 @@ static int asio_init(AudioBackend *ab, const char *device_name,
 
     ctx->channelInfos = new ASIOChannelInfo[longBufs];
     for (int i = 0; i < num_in_ch; i++) {
-        ctx->channelInfos[i].channel = i;
+        ctx->channelInfos[i].channel = ctx->in_map[i];
         ctx->channelInfos[i].isInput = ASIOTrue;
         ASIOGetChannelInfo(&ctx->channelInfos[i]);
         ctx->in_sample_types[i] = ctx->channelInfos[i].type;
     }
     for (int i = 0; i < num_out_ch; i++) {
         int idx = num_in_ch + i;
-        ctx->channelInfos[idx].channel = i;
+        ctx->channelInfos[idx].channel = ctx->out_map[i];
         ctx->channelInfos[idx].isInput = ASIOFalse;
         ASIOGetChannelInfo(&ctx->channelInfos[idx]);
         ctx->out_sample_types[i] = ctx->channelInfos[idx].type;

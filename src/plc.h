@@ -24,6 +24,7 @@ typedef struct {
     int          channels;
     int          enabled;
     unsigned int fade_frames; /* full-amplitude fade length */
+    unsigned int fade_pos;    /* frames already concealed in this loss run */
     int32_t      last_frame[16];
 } PlcState;
 

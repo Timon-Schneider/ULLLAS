@@ -62,6 +62,7 @@ static inline int32_t unpack_s32_le(const uint8_t *p) {
 size_t pcm_pack(const int32_t *const *channels, int num_channels, int num_samples, int bit_depth, uint8_t *out,
                 size_t out_capacity) {
     if (num_channels < 1 || num_channels > 255 || num_samples < 1) return 0;
+    if (bit_depth != 16 && bit_depth != 24 && bit_depth != 32) return 0;
     int    bps        = pcm_bytes_per_sample(bit_depth);
     size_t frame_size = (size_t)bps * (size_t)num_channels;
     size_t total      = frame_size * (size_t)num_samples;
@@ -101,6 +102,7 @@ size_t pcm_pack(const int32_t *const *channels, int num_channels, int num_sample
 size_t pcm_pack_interleaved(const int32_t *interleaved, int num_channels, int num_samples, int bit_depth, uint8_t *out,
                             size_t out_capacity) {
     if (num_channels < 1 || num_channels > 255 || num_samples < 1) return 0;
+    if (bit_depth != 16 && bit_depth != 24 && bit_depth != 32) return 0;
     int    bps        = pcm_bytes_per_sample(bit_depth);
     size_t frame_size = (size_t)bps * (size_t)num_channels;
     size_t total      = frame_size * (size_t)num_samples;
@@ -136,6 +138,7 @@ size_t pcm_pack_interleaved(const int32_t *interleaved, int num_channels, int nu
 size_t pcm_unpack_interleaved(const uint8_t *in, size_t in_len, int num_channels, int bit_depth, int32_t *out,
                               int max_samples) {
     if (num_channels < 1 || num_channels > 255) return 0;
+    if (bit_depth != 16 && bit_depth != 24 && bit_depth != 32) return 0;
     int    bps        = pcm_bytes_per_sample(bit_depth);
     size_t frame_size = (size_t)bps * (size_t)num_channels;
     if (frame_size == 0) return 0;

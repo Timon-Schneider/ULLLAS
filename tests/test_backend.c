@@ -83,8 +83,10 @@ typedef struct {
     int buffer_size;
     int num_in;
     int num_out;
-    int out_map[TEST_MAX_CHANNELS];      /* callback channel -> file channel */
-    int out_map_inv[TEST_MAX_CHANNELS];  /* file channel -> callback channel */
+    int in_map[TEST_MAX_CHANNELS];       /* stream channel -> input WAV channel */
+    int out_map[TEST_MAX_CHANNELS];      /* stream channel -> output WAV channel */
+    int out_map_inv[TEST_MAX_CHANNELS];  /* output WAV channel -> stream channel */
+    int out_wav_channels;                /* physical output channels recorded */
 
     audio_callback_t callback;
     void            *userdata;
@@ -252,7 +254,7 @@ static void wav_free(TestWav *w) {
     memset(w, 0, sizeof(*w));
 }
 
-static int wav_load(const char *path, int want_channels, int want_rate, TestWav *out) {
+static int wav_load(const char *path, int want_channels, const int *channel_map, int want_rate, TestWav *out) {
     memset(out, 0, sizeof(*out));
 
     FILE *f = fopen(path, "rb");
@@ -330,10 +332,14 @@ static int wav_load(const char *path, int want_channels, int want_rate, TestWav 
         fprintf(stderr, "test backend: WAV is missing fmt/data chunks\n");
         return -1;
     }
-    if (file_ch < want_channels) {
-        free(buf);
-        fprintf(stderr, "test backend: WAV has %d channels, need %d\n", file_ch, want_channels);
-        return -1;
+    for (int i = 0; i < want_channels; i++) {
+        int physical = channel_map ? channel_map[i] : i;
+        if (physical < 0 || physical >= file_ch) {
+            free(buf);
+            fprintf(stderr, "test backend: WAV has %d channels, channel map needs %d\n", file_ch,
+                    physical + 1);
+            return -1;
+        }
     }
     if (file_rate != want_rate) {
         free(buf);
@@ -356,7 +362,7 @@ static int wav_load(const char *path, int want_channels, int want_rate, TestWav 
         return -1;
     }
 
-    int32_t *conv = (int32_t *)malloc(frames * (size_t)want_channels * sizeof(int32_t));
+    int32_t *conv = (int32_t *)malloc(frames * (size_t)file_ch * sizeof(int32_t));
     if (!conv) {
         free(buf);
         return -1;
@@ -364,7 +370,7 @@ static int wav_load(const char *path, int want_channels, int want_rate, TestWav 
 
     for (size_t i = 0; i < frames; i++) {
         const uint8_t *fp = data + i * frame_size;
-        for (int ch = 0; ch < want_channels; ch++) {
+        for (int ch = 0; ch < file_ch; ch++) {
             const uint8_t *sp = fp + (size_t)ch * bytes_per;
             int32_t        v;
             if (is_float) {
@@ -391,12 +397,12 @@ static int wav_load(const char *path, int want_channels, int want_rate, TestWav 
             } else {
                 v = (int32_t)rd_u32(sp);
             }
-            conv[i * (size_t)want_channels + ch] = v;
+            conv[i * (size_t)file_ch + ch] = v;
         }
     }
 
     free(buf);
-    out->channels    = want_channels;
+    out->channels    = file_ch;
     out->sample_rate = file_rate;
     out->bits        = bits;
     out->is_float    = is_float;
@@ -425,8 +431,9 @@ static int wav_out_open(TestBackend *tb, const char *path) {
         fprintf(stderr, "test backend: cannot create output WAV '%s'\n", path);
         return -1;
     }
-    uint32_t byte_rate   = (uint32_t)tb->sample_rate * (uint32_t)tb->channels * 4u;
-    uint16_t block_align = (uint16_t)(tb->channels * 4);
+    int      out_ch      = tb->out_wav_channels > 0 ? tb->out_wav_channels : tb->num_out;
+    uint32_t byte_rate   = (uint32_t)tb->sample_rate * (uint32_t)out_ch * 4u;
+    uint16_t block_align = (uint16_t)(out_ch * 4);
 
     /* Keep the real-time callback from being blocked by small filesystem
      * writes on hosted runners. */
@@ -437,7 +444,7 @@ static int wav_out_open(TestBackend *tb, const char *path) {
     fwrite("WAVEfmt ", 1, 8, f);
     wr_u32(f, 16);
     wr_u16(f, 1); /* PCM */
-    wr_u16(f, (uint16_t)tb->channels);
+    wr_u16(f, (uint16_t)out_ch);
     wr_u32(f, (uint32_t)tb->sample_rate);
     wr_u32(f, byte_rate);
     wr_u16(f, block_align);
@@ -504,7 +511,8 @@ static void fill_inputs(TestBackend *tb, int nframes) {
             int32_t v = 0;
             if (tb->have_wav) {
                 if (frame < tb->wav.frames) {
-                    v = tb->wav.data[frame * (int64_t)tb->num_in + ch];
+                    int physical = tb->in_map[ch];
+                    v = tb->wav.data[frame * (int64_t)tb->wav.channels + physical];
                 } else {
                     tb->input_underruns++;
                 }
@@ -524,17 +532,18 @@ static void fill_inputs(TestBackend *tb, int nframes) {
 
 static void write_outputs(TestBackend *tb, int nframes) {
     if (!tb->out_file || tb->num_out <= 0) return;
+    int out_ch = tb->out_wav_channels > 0 ? tb->out_wav_channels : tb->num_out;
     for (int i = 0; i < nframes; i++) {
-        for (int ch = 0; ch < tb->num_out; ch++) {
-            int src = tb->out_map_inv[ch];
-            tb->interleaved[(size_t)i * (size_t)tb->num_out + (size_t)ch] =
+        for (int ch = 0; ch < out_ch; ch++) {
+            int src = ch < TEST_MAX_CHANNELS ? tb->out_map_inv[ch] : -1;
+            tb->interleaved[(size_t)i * (size_t)out_ch + (size_t)ch] =
                 (src >= 0 && src < tb->num_out) ? tb->out_planar[src][i] : 0;
         }
     }
-    size_t samples = (size_t)nframes * (size_t)tb->num_out;
+    size_t samples = (size_t)nframes * (size_t)out_ch;
     size_t written = fwrite(tb->interleaved, sizeof(int32_t), samples, tb->out_file);
     tb->out_bytes += (uint64_t)written * sizeof(int32_t);
-    tb->out_frames += (uint64_t)(written / (size_t)tb->num_out);
+    tb->out_frames += (uint64_t)(written / (size_t)out_ch);
 }
 
 static unsigned int rng_next(TestBackend *tb) {
@@ -660,7 +669,8 @@ static void *backend_thread_entry(void *arg) {
 /* ---------------------------------------------------------------------- */
 
 static int test_init(AudioBackend *ab, const char *device_name, unsigned int sample_rate, int num_in_ch,
-                     int num_out_ch, int buffer_size, audio_callback_t cb, void *userdata) {
+                     int num_out_ch, const int *in_channel_map, const int *out_channel_map,
+                     int buffer_size, audio_callback_t cb, void *userdata) {
     (void)device_name;
     TestBackend *tb = (TestBackend *)ab;
     memset(&tb->wav, 0, sizeof(tb->wav));
@@ -676,29 +686,27 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     tb->period      = (double)buffer_size / (double)sample_rate;
 
     for (int i = 0; i < TEST_MAX_CHANNELS; i++) {
-        tb->out_map[i] = i;
-        tb->out_map_inv[i] = i;
+        tb->in_map[i]      = i;
+        tb->out_map[i]     = i;
+        tb->out_map_inv[i] = -1;
     }
-    if (num_out_ch > 0) {
-        const char *map = getenv("ULLLAS_TEST_OUT_MAP");
-        if (map && *map) {
-            const char *p = map;
-            for (int i = 0; i < num_out_ch; i++) {
-                char *end = NULL;
-                long  v   = strtol(p, &end, 10);
-                if (end == p || v < 0 || v >= num_out_ch) return -1;
-                tb->out_map[i] = (int)v;
-                p = end;
-                if (*p == ',') p++;
-            }
-            if (*p != '\0') return -1;
-            for (int i = 0; i < num_out_ch; i++) tb->out_map_inv[i] = -1;
-            for (int i = 0; i < num_out_ch; i++) {
-                if (tb->out_map_inv[tb->out_map[i]] != -1) return -1;
-                tb->out_map_inv[tb->out_map[i]] = i;
-            }
-        }
+    for (int i = 0; i < num_in_ch && i < TEST_MAX_CHANNELS; i++) {
+        int v = in_channel_map ? in_channel_map[i] : i;
+        if (v < 0 || v >= TEST_MAX_CHANNELS) return -1;
+        tb->in_map[i] = v;
     }
+    int max_out_phys = -1;
+    for (int i = 0; i < num_out_ch && i < TEST_MAX_CHANNELS; i++) {
+        int v = out_channel_map ? out_channel_map[i] : i;
+        if (v < 0 || v >= TEST_MAX_CHANNELS) return -1;
+        tb->out_map[i] = v;
+        if (v > max_out_phys) max_out_phys = v;
+    }
+    for (int i = 0; i < num_out_ch && i < TEST_MAX_CHANNELS; i++) {
+        if (tb->out_map_inv[tb->out_map[i]] != -1) return -1; /* duplicate physical output */
+        tb->out_map_inv[tb->out_map[i]] = i;
+    }
+    tb->out_wav_channels = num_out_ch > 0 ? max_out_phys + 1 : 0;
 
     if (tb->channels < 1 || tb->channels > TEST_MAX_CHANNELS) {
         fprintf(stderr, "test backend: bad channel count %d\n", tb->channels);
@@ -735,7 +743,7 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     if (tb->is_sender) {
         const char *wav_in = getenv("ULLLAS_TEST_WAV_IN");
         if (wav_in && *wav_in) {
-            if (wav_load(wav_in, num_in_ch, (int)sample_rate, &tb->wav) != 0) return -1;
+            if (wav_load(wav_in, num_in_ch, in_channel_map, (int)sample_rate, &tb->wav) != 0) return -1;
             tb->have_wav = 1;
         }
         const char *marker_ms = getenv("ULLLAS_TEST_MARKER_EVERY_MS");
@@ -760,7 +768,8 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     tb->out_scratch = (int32_t *)calloc((size_t)(num_out_ch ? num_out_ch : 1) * (size_t)buffer_size, sizeof(int32_t));
     tb->in_planar   = (int32_t **)calloc((size_t)(num_in_ch ? num_in_ch : 1), sizeof(int32_t *));
     tb->out_planar  = (int32_t **)calloc((size_t)(num_out_ch ? num_out_ch : 1), sizeof(int32_t *));
-    tb->interleaved = (int32_t *)calloc((size_t)(num_out_ch ? num_out_ch : 1) * (size_t)buffer_size,
+    int out_scratch_ch = tb->out_wav_channels > 0 ? tb->out_wav_channels : (num_out_ch ? num_out_ch : 1);
+    tb->interleaved = (int32_t *)calloc((size_t)out_scratch_ch * (size_t)buffer_size,
                                         sizeof(int32_t));
     if (!tb->in_scratch || !tb->out_scratch || !tb->in_planar || !tb->out_planar || !tb->interleaved) {
         fprintf(stderr, "test backend: allocation failed\n");
