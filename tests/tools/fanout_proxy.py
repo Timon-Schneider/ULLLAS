@@ -41,6 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     sock.bind(split_host_port(args.listen))
     sock.setblocking(False)
+    print(json.dumps({"role": "fanout", "event": "start", "listen": args.listen}), flush=True)
 
     received = sent = errors = 0
     start = time.perf_counter()

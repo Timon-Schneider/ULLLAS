@@ -273,6 +273,24 @@ def wait_for_path(path: Path, timeout: float = 5.0) -> bool:
     return False
 
 
+def wait_for_log_text(path: Path, needle: str, timeout: float = 10.0) -> bool:
+    """Wait until a helper process has announced startup in its log.
+
+    Python helpers bind their UDP socket before printing the start JSON line;
+    waiting for that line avoids losing the sender's first packets when a
+    hosted runner is slow to start the helper process.
+    """
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
+        try:
+            if needle in path.read_text(encoding="utf-8", errors="replace"):
+                return True
+        except OSError:
+            pass
+        time.sleep(0.02)
+    return False
+
+
 def close_proc(p: Optional[subprocess.Popen]) -> None:
     if not p:
         return
@@ -507,7 +525,8 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             failures.append("receiver did not become ready")
         proxy = start_proc(proxy_cmd, dict(os.environ, PYTHONUNBUFFERED="1"),
                            case_dir / "proxy.log")
-        time.sleep(0.20)
+        if not wait_for_log_text(case_dir / "proxy.log", '"event": "start"'):
+            failures.append("network emulator did not become ready")
         tx_launch_offset = time.perf_counter() - t0
         tx = start_proc(tx_cmd, env_tx, case_dir / "sender.log")
 
@@ -562,6 +581,8 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             proxy2_cmd[proxy2_cmd.index("--stats-jsonl") + 1] = str(case_dir / "proxy_2.jsonl")
             second_proxy = start_proc(proxy2_cmd, dict(os.environ, PYTHONUNBUFFERED="1"),
                                       case_dir / "proxy_2.log")
+            if not wait_for_log_text(case_dir / "proxy_2.log", '"event": "start"'):
+                failures.append("second network emulator did not become ready")
             proxy = second_proxy
 
         # Let the processes hit their own duration timers.
@@ -777,7 +798,9 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                     "--seed", str(1234 + i)]
             proxy_procs[i] = start_proc(pcmd, dict(os.environ, PYTHONUNBUFFERED="1"),
                                         case_dir / f"proxy_{i}.log")
-        time.sleep(0.2)
+        for i in range(n):
+            if not wait_for_log_text(case_dir / f"proxy_{i}.log", '"event": "start"'):
+                failures.append(f"proxy {i} did not become ready")
 
         fan_cmd = [sys.executable, str(HERE / "fanout_proxy.py"),
                    "--listen", f"127.0.0.1:{fanout_port}",
@@ -787,7 +810,8 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
             fan_cmd += ["--forward", f"127.0.0.1:{port}"]
         fanout = start_proc(fan_cmd, dict(os.environ, PYTHONUNBUFFERED="1"),
                             case_dir / "fanout.log")
-        time.sleep(0.15)
+        if not wait_for_log_text(case_dir / "fanout.log", '"event": "start"'):
+            failures.append("fanout hub did not become ready")
 
         env_tx = dict(os.environ)
         env_tx.update({
