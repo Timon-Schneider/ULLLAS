@@ -1,5 +1,6 @@
 #include "network.h"
 #include "pcm_proto.h"
+#include "udp_chunk.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -278,10 +279,15 @@ int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int ch
     if (samples <= 0 || channels_count <= 0) return -1;
 
     int max_per_pkt = tx->max_samples_per_packet;
-    int offset      = 0;
-    while (offset < samples) {
-        int chunk = samples - offset;
-        if (chunk > max_per_pkt) chunk = max_per_pkt;
+    /* Split large audio blocks into balanced MTU-sized packets instead of
+     * max-sized packets plus a tiny tail (see udp_chunk.h). */
+    int packets = udp_chunk_packet_count(samples, max_per_pkt);
+    if (packets < 1) packets = 1;
+    int offset = 0;
+    for (int i = 0; i < packets && offset < samples; i++) {
+        int remaining = samples - offset;
+        int left      = packets - i;
+        int chunk     = udp_chunk_size(remaining, left, max_per_pkt);
         if (emit_data_packet(tx, channels, channels_count, chunk, offset) < 0) {
             /* Hard error - keep going so audio doesn't stall, but
              * count it. */

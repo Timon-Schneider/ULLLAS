@@ -102,6 +102,23 @@ class NetemContractTests(unittest.TestCase):
         self.assertEqual(HEADER_SIZE, struct.calcsize("<IIQBBHIBBH"))
         self.assertEqual(HEADER_SIZE, 28)
 
+    def test_packet_sample_size_telemetry(self) -> None:
+        emu = Emulator(args_for("clean"))
+        try:
+            packet_sizes = [128, 128, 16, 240]
+            for i, ns in enumerate(packet_sizes):
+                payload = b"\x01" * (ns * 2 * 3)
+                pkt = HEADER_STRUCT.pack(ULLB_MAGIC, i, i * ns, 24, 2, ns,
+                                         48000, 0, 0, 0) + payload
+                emu.impair(pkt, i * 0.001)
+            d = emu.stats.as_dict()
+            self.assertEqual(d["min_num_samples"], 16)
+            self.assertEqual(d["max_num_samples"], 240)
+            self.assertEqual(d["sample_packets"], 4)
+            self.assertAlmostEqual(d["mean_num_samples"], 128.0)
+        finally:
+            emu.sock.close()
+
 
 if __name__ == "__main__":
     unittest.main()

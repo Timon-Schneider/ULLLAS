@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(ulllas VERSION 2.0.2 LANGUAGES C CXX)
+project(ulllas VERSION 2.0.3 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -31,6 +31,7 @@ set(HEADERS
     src/fec.h
     src/ringbuffer.h
     src/rt_thread.h
+    src/udp_chunk.h
     src/asio_backend.h
     src/jack_backend.h
     src/drift_src.h
@@ -92,7 +93,7 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/Info.plist"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.ulllas.audio"
         MACOSX_BUNDLE_BUNDLE_NAME "ULLLAS"
-        MACOSX_BUNDLE_BUNDLE_VERSION "2.0.2"
+        MACOSX_BUNDLE_BUNDLE_VERSION "2.0.3"
     )
 endif()
 

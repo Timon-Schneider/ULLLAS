@@ -12,6 +12,7 @@
 #include "pcm_proto.h"
 #include "plc.h"
 #include "ringbuffer.h"
+#include "udp_chunk.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -793,6 +794,63 @@ static void test_pcm_invalid(void) {
                 "invalid PCM bit depth 0 is silently treated as 32-bit");
 }
 
+static void test_udp_chunk_plan(void) {
+    static const int limits[] = {1, 2, 7, 16, 64, 120, 128, 160, 180, 240,
+                                 241, 480, 512, 4096};
+    for (size_t li = 0; li < sizeof(limits) / sizeof(limits[0]); li++) {
+        int max_per_pkt = limits[li];
+        int failures    = 0;
+        for (int samples = 1; samples <= 1024; samples++) {
+            int packets = udp_chunk_packet_count(samples, max_per_pkt);
+            int ok = packets >= 1 &&
+                     packets == (samples + max_per_pkt - 1) / max_per_pkt &&
+                     (packets - 1) * max_per_pkt < samples;
+            int offset    = 0;
+            int min_chunk = samples + 1;
+            int max_chunk = 0;
+            for (int i = 0; ok && i < packets; i++) {
+                int remaining = samples - offset;
+                int left      = packets - i;
+                int chunk     = udp_chunk_size(remaining, left, max_per_pkt);
+                if (chunk < 1 || chunk > max_per_pkt || chunk > remaining) {
+                    ok = 0;
+                    break;
+                }
+                if (chunk < min_chunk) min_chunk = chunk;
+                if (chunk > max_chunk) max_chunk = chunk;
+                offset += chunk;
+            }
+            if (!ok || offset != samples || max_chunk - min_chunk > 1) {
+                if (failures < 3) {
+                    fprintf(stderr, "FAIL chunk plan samples=%d max=%d offset=%d\n",
+                            samples, max_per_pkt, offset);
+                }
+                failures++;
+            }
+        }
+        CHECK(failures == 0);
+    }
+    /* Specific regression: 256 frames of 2ch/24-bit data with a 240-frame
+     * MTU limit must split 128+128, not 240+16. */
+    CHECK(udp_chunk_packet_count(256, 240) == 2);
+    CHECK(udp_chunk_size(256, 2, 240) == 128);
+    CHECK(udp_chunk_size(128, 1, 240) == 128);
+    /* 241 and 481 used to become 240+1 and 240+240+1. */
+    CHECK(udp_chunk_packet_count(241, 240) == 2);
+    CHECK(udp_chunk_size(241, 2, 240) == 121);
+    CHECK(udp_chunk_size(120, 1, 240) == 120);
+    CHECK(udp_chunk_packet_count(481, 240) == 3);
+    CHECK(udp_chunk_size(481, 3, 240) == 161);
+    CHECK(udp_chunk_size(320, 2, 240) == 160);
+    CHECK(udp_chunk_size(160, 1, 240) == 160);
+
+    CHECK(udp_chunk_packet_count(0, 240) == 0);
+    CHECK(udp_chunk_packet_count(256, 0) == 0);
+    CHECK(udp_chunk_size(0, 2, 240) == 0);
+    CHECK(udp_chunk_size(256, 0, 240) == 0);
+    CHECK(udp_chunk_size(256, 2, 0) == 0);
+}
+
 static void test_plc_history(void) {
     PlcState p;
     int32_t out[64];
@@ -922,6 +980,7 @@ int main(void) {
     test_plc();
     test_plc_history();
     test_ringbuffer();
+    test_udp_chunk_plan();
     test_drift_src();
     test_drift_src_fidelity();
 

@@ -254,6 +254,7 @@ typedef struct {
     int      used;
     uint32_t seq;
     uint16_t num_samples;
+    uint64_t timestamp;
     double   arrival;
     size_t   payload_len;
 } RxPendingPacket;
@@ -280,6 +281,8 @@ typedef struct {
     /* For loss / dup / reorder detection on the non-FEC fast path. */
     uint32_t last_emitted_seq;
     int      have_last_seq;
+    uint64_t last_emitted_timestamp; /* sender frame counter at end of last payload */
+    int      have_last_timestamp;
     int      drift_comp_enabled;
     /* Set by the network thread on sender restart; consumed by the
      * audio callback (single-threaded with the SRC state). */
@@ -380,12 +383,12 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
 
     if (!st->started) {
         /* Prime the configured jitter target plus the first output block:
-         * the callback immediately consumes one block, so without this the
-         * steady-state ring would hold one packet less than configured and a
-         * single delayed packet could cause an underrun.  Drift mode already
-         * includes its safety packet in jitter_target_frames. */
-        size_t start_frames = (size_t)st->jitter_target_frames;
-        if (!st->drift_comp_enabled) start_frames += (size_t)nframes;
+         * the callback immediately consumes one block.  After that first
+         * callback the ring (plus SRC FIFO in drift mode) holds exactly the
+         * configured jitter target, regardless of drift mode.  Using the
+         * same priming rule for both paths avoids an extra packet of
+         * startup latency when drift-comp is enabled. */
+        size_t start_frames = (size_t)st->jitter_target_frames + (size_t)nframes;
         if (avail >= start_frames) {
             st->started = 1;
         } else {
@@ -400,12 +403,17 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
         if (st->src_reset_pending) {
             drift_src_reset(&st->src);
             st->src_ratio         = 1.0;
-            st->buf_smooth        = (double)st->jitter_target_frames;
+            st->buf_smooth        = (double)st->jitter_target_frames + (double)nframes;
             st->src_reset_pending = 0;
         }
 
         {
-            double target = (double)st->jitter_target_frames;
+            /* `avail` is measured before this callback consumes its output
+             * block, so the steady-state total includes the newly arrived
+             * packet on top of the configured jitter target.  Targeting the
+             * pre-consume level keeps the actual retained delay at exactly
+             * jitter_target_frames instead of an accidental extra packet. */
+            double target = (double)st->jitter_target_frames + (double)nframes;
             /* The SRC FIFO is part of the total buffered audio.  Looking at
              * the ring alone makes the controller think the buffer is always
              * empty, so it keeps raising the ratio and bends the pitch. */
@@ -425,7 +433,7 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
              * sawtooth / initial priming level.  Only correct if the average
              * buffered audio starts approaching empty or growing excessively. */
             double low  = target * 0.70;
-            double high = target + 2.0 * (double)st->buffer_size;
+            double high = target + (double)st->buffer_size;
             double trim = 0.0;
             if (st->buf_smooth < low) {
                 trim = ((low - st->buf_smooth) / (double)st->buffer_size) * 0.001;
@@ -509,8 +517,10 @@ static int rx_restart_jump(const ReceiverState *st, uint32_t seq) {
 }
 
 static void rx_reset_stream(ReceiverState *st) {
-    st->have_last_seq    = 0;
-    st->last_emitted_seq = 0;
+    st->have_last_seq         = 0;
+    st->last_emitted_seq      = 0;
+    st->have_last_timestamp   = 0;
+    st->last_emitted_timestamp = 0;
     rate_reset(&st->tx_rate);
     rb_reset(&st->rb);
     st->started = 0;
@@ -531,9 +541,39 @@ static void rx_conceal_block(ReceiverState *st, uint16_t fill_len) {
     st->total_frames_rx += (uint64_t)fill_len;
 }
 
+/* Conceal an exact number of missing frames, splitting into scratch-sized
+ * calls so PLC fade state still advances continuously. */
+static void rx_conceal_frames(ReceiverState *st, uint64_t frames) {
+    while (frames > 0) {
+        size_t chunk = (size_t)frames;
+        if (chunk > st->unpack_scratch_frames) chunk = st->unpack_scratch_frames;
+        if (chunk == 0) break;
+        uint16_t fill_len = (uint16_t)chunk;
+        rx_conceal_block(st, fill_len);
+        frames -= (uint64_t)chunk;
+    }
+}
+
+/* Determine how many frames a sequence gap actually represents.  The
+ * sender's frame timestamp gives the exact count even when MTU chunking
+ * produces packets of slightly different sizes (e.g. 241 -> 121+120);
+ * using the next packet's num_samples would otherwise shift the timeline
+ * by one frame per lost packet.  Falls back to packet-count * nominal size
+ * for malformed/hostile timestamp jumps. */
+static uint64_t rx_gap_frames(const ReceiverState *st, uint32_t missing_packets, uint16_t fallback_frames,
+                              uint64_t timestamp, int have_timestamp) {
+    uint64_t fallback = (uint64_t)missing_packets * (uint64_t)fallback_frames;
+    if (have_timestamp && st->have_last_timestamp && timestamp > st->last_emitted_timestamp) {
+        uint64_t diff = timestamp - st->last_emitted_timestamp;
+        uint64_t cap  = fallback * 2u + 64u;
+        if (diff <= cap && diff <= (uint64_t)RX_RB_FRAMES) return diff;
+    }
+    return fallback;
+}
+
 /* Unpack one normal data payload and append it to the playback ring. */
 static void rx_deliver_payload(ReceiverState *st, uint32_t seq, uint16_t num_samples, const uint8_t *payload,
-                               size_t payload_len) {
+                               size_t payload_len, uint64_t timestamp, int have_timestamp) {
     size_t want_bytes = expected_payload_bytes(st->channels, st->bit_depth, num_samples);
     if (num_samples > st->unpack_scratch_frames) {
         num_samples = (uint16_t)st->unpack_scratch_frames;
@@ -542,6 +582,10 @@ static void rx_deliver_payload(ReceiverState *st, uint32_t seq, uint16_t num_sam
     if (want_bytes > payload_len) want_bytes = payload_len;
     size_t n = pcm_unpack_interleaved(payload, want_bytes, st->channels, st->bit_depth, st->unpack_scratch,
                                       (int)st->unpack_scratch_frames);
+    if (have_timestamp) {
+        st->last_emitted_timestamp = timestamp + (uint64_t)n;
+        st->have_last_timestamp    = 1;
+    }
     if (n == 0) {
         st->last_emitted_seq = seq;
         st->have_last_seq    = 1;
@@ -594,7 +638,8 @@ static void rx_emit_packet(uint32_t seq, uint16_t num_samples, const uint8_t *pa
         return;
     }
 
-    rx_deliver_payload(st, seq, num_samples, payload, expected_payload_bytes(st->channels, st->bit_depth, num_samples));
+    rx_deliver_payload(st, seq, num_samples, payload,
+                       expected_payload_bytes(st->channels, st->bit_depth, num_samples), 0, 0);
 }
 
 /* ------------------------- non-FEC reorder buffer ----------------------- */
@@ -606,8 +651,8 @@ static int rx_pending_find(const ReceiverState *st, uint32_t seq) {
     return -1;
 }
 
-static int rx_pending_store(ReceiverState *st, uint32_t seq, uint16_t num_samples, const uint8_t *payload,
-                            size_t payload_len, double now) {
+static int rx_pending_store(ReceiverState *st, uint32_t seq, uint16_t num_samples, uint64_t timestamp,
+                            const uint8_t *payload, size_t payload_len, double now) {
     int slot = -1;
     for (int i = 0; i < RX_REORDER_SLOTS; i++) {
         if (!st->pending[i].used) {
@@ -624,6 +669,7 @@ static int rx_pending_store(ReceiverState *st, uint32_t seq, uint16_t num_sample
     st->pending[slot].used        = 1;
     st->pending[slot].seq         = seq;
     st->pending[slot].num_samples = num_samples;
+    st->pending[slot].timestamp   = timestamp;
     st->pending[slot].arrival     = now;
     st->pending[slot].payload_len = copy;
     return slot;
@@ -642,10 +688,11 @@ static int rx_pending_release(ReceiverState *st, double now, int force_expire) {
         if (idx >= 0) {
             uint32_t seq  = st->pending[idx].seq;
             uint16_t ns   = st->pending[idx].num_samples;
+            uint64_t ts   = st->pending[idx].timestamp;
             uint8_t *pl   = st->pending_payload + (size_t)idx * st->pending_stride;
             size_t    len = st->pending[idx].payload_len;
             st->pending[idx].used = 0;
-            rx_deliver_payload(st, seq, ns, pl, len);
+            rx_deliver_payload(st, seq, ns, pl, len, ts, 1);
             progress = 1;
             continue;
         }
@@ -677,11 +724,11 @@ static int rx_pending_release(ReceiverState *st, double now, int force_expire) {
             rx_reset_stream(st);
             return 1;
         }
-        for (uint32_t g = 0; g < missing; g++) {
-            rx_conceal_block(st, fill_len);
-            st->total_packets_lost++;
-            st->total_packets_rx++;
-        }
+        uint64_t missing_frames = rx_gap_frames(st, missing, fill_len,
+                                               st->pending[future_idx].timestamp, 1);
+        rx_conceal_frames(st, missing_frames);
+        st->total_packets_lost += missing;
+        st->total_packets_rx += missing;
         st->last_emitted_seq = expected + missing - 1u;
         st->have_last_seq    = 1;
         progress = 1;
@@ -689,8 +736,8 @@ static int rx_pending_release(ReceiverState *st, double now, int force_expire) {
     return progress;
 }
 
-static void rx_handle_nonfec_packet(ReceiverState *st, uint32_t seq, uint16_t num_samples, const uint8_t *payload,
-                                    size_t payload_len, double now) {
+static void rx_handle_nonfec_packet(ReceiverState *st, uint32_t seq, uint16_t num_samples, uint64_t timestamp,
+                                    const uint8_t *payload, size_t payload_len, double now) {
     if (st->have_last_seq) {
         if (rx_restart_jump(st, seq)) {
             rx_reset_stream(st);
@@ -721,7 +768,7 @@ static void rx_handle_nonfec_packet(ReceiverState *st, uint32_t seq, uint16_t nu
     }
 
     if (!st->have_last_seq) {
-        rx_deliver_payload(st, seq, num_samples, payload, payload_len);
+        rx_deliver_payload(st, seq, num_samples, payload, payload_len, timestamp, 1);
         rx_pending_release(st, now, 0);
         return;
     }
@@ -741,28 +788,27 @@ static void rx_handle_nonfec_packet(ReceiverState *st, uint32_t seq, uint16_t nu
             if (missing > max_fill) {
                 rx_reset_stream(st);
             } else {
+                uint64_t missing_frames = rx_gap_frames(st, missing, fill_len, timestamp, 1);
+                rx_conceal_frames(st, missing_frames);
                 st->total_packets_lost += missing;
-                for (uint32_t g = 0; g < missing; g++) {
-                    rx_conceal_block(st, fill_len);
-                    st->total_packets_rx++;
-                }
+                st->total_packets_rx += missing;
                 st->last_emitted_seq = seq - 1u;
                 st->have_last_seq    = 1;
             }
         }
-        rx_deliver_payload(st, seq, num_samples, payload, payload_len);
+        rx_deliver_payload(st, seq, num_samples, payload, payload_len, timestamp, 1);
         rx_pending_release(st, now, 0);
         return;
     }
 
     if (gap > 1) st->total_reorders++;
 
-    int slot = rx_pending_store(st, seq, num_samples, payload, payload_len, now);
+    int slot = rx_pending_store(st, seq, num_samples, timestamp, payload, payload_len, now);
     if (slot < 0) {
         /* Reorder buffer full: force the oldest gap out so the stream can
          * continue instead of dropping packets indefinitely. */
         rx_pending_release(st, now, 1);
-        slot = rx_pending_store(st, seq, num_samples, payload, payload_len, now);
+        slot = rx_pending_store(st, seq, num_samples, timestamp, payload, payload_len, now);
         if (slot < 0) return;
     }
     rx_pending_release(st, now, 0);
@@ -976,10 +1022,13 @@ static int run_receiver(Config *cfg) {
             effective_jitter = cfg->fec_group_size + 1;
         }
         st.jitter_target_frames = (int)effective_jitter * st.buffer_size;
-        /* Keep the SRC filter history plus one packet of safety margin so a
-         * single late/missed packet arrival on a busy host cannot starve the
-         * resampler at the bottom of the normal packet-arrival sawtooth. */
-        if (cfg->drift_comp) st.jitter_target_frames += DRIFT_SRC_TAPS + st.buffer_size;
+        /* The SRC filter history is tiny (~0.3 ms) and lives inside the
+         * configured jitter delay; it must not add another full packet of
+         * playback latency.  Only tiny buffer sizes need a floor so the
+         * resampler always has its TAPS history available. */
+        if (cfg->drift_comp && st.jitter_target_frames < DRIFT_SRC_TAPS + 2) {
+            st.jitter_target_frames = DRIFT_SRC_TAPS + 2;
+        }
     }
     /* The SRC only keeps its filter history between callbacks; each callback
      * tops the FIFO up to the exact amount needed for the next output block. */
@@ -1040,7 +1089,7 @@ static int run_receiver(Config *cfg) {
     if (st.drift_comp_enabled) {
         drift_src_init(&st.src, st.channels);
         st.src_ratio          = 1.0;
-        st.buf_smooth         = (double)st.jitter_target_frames;
+        st.buf_smooth         = (double)st.jitter_target_frames + (double)st.buffer_size;
         st.src_buf_frames = 1024;
         if (st.src_target_frames + 256 > st.src_buf_frames)
             st.src_buf_frames = st.src_target_frames + 256;
@@ -1123,7 +1172,8 @@ static int run_receiver(Config *cfg) {
 #ifdef _WIN32
     fprintf(stderr, "IMPORTANT: Click the ASIO4ALL tray icon and enable your speaker/headphone output!\n");
 #endif
-    fprintf(stderr, "Waiting for stream (need %d frames to start)...\n", st.jitter_target_frames);
+    fprintf(stderr, "Waiting for stream (need %d frames to start)...\n",
+            st.jitter_target_frames + st.buffer_size);
 
     /* This thread does the receive loop. Raise its priority - the audio
      * callback already runs at driver RT priority. */
@@ -1153,7 +1203,8 @@ static int run_receiver(Config *cfg) {
                 fec_rx_process(&st.fec, hdr.seq, (hdr.flags & PCM_FLAG_PARITY) ? 1 : 0, hdr.num_samples, payload,
                                payload_len, rx_emit_packet, &st);
             } else if ((hdr.flags & PCM_FLAG_PARITY) == 0) {
-                rx_handle_nonfec_packet(&st, hdr.seq, hdr.num_samples, payload, payload_len, mono_seconds());
+                rx_handle_nonfec_packet(&st, hdr.seq, hdr.num_samples, hdr.timestamp, payload, payload_len,
+                                        mono_seconds());
             }
         } else if (!st.fec_enabled) {
             /* Idle timeout tick: expire any pending out-of-order gap even if

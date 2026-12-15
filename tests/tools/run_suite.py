@@ -77,6 +77,15 @@ class Scenario:
     known_issue: str = ""
 
 
+def needs_telemetry(sc: Scenario) -> bool:
+    if (sc.drift_comp or sc.marker_every_ms > 0
+            or sc.expect in ("drift", "drift_pitch", "drift_measure",
+                             "buffer", "diagnose", "degradation")):
+        return True
+    return any(k in sc.thresholds for k in
+               ("max_median_fill_frames", "max_abs_buffer_drift_ppm"))
+
+
 def clean_quality_scenarios(buffer_size: int, jitter_packets: int) -> list[Scenario]:
     return [
         Scenario("clean_24", "clean", duration=6, buffer=buffer_size,
@@ -174,6 +183,53 @@ def full_scenarios() -> list[Scenario]:
                  marker_every_ms=500, expect="latency",
                  thresholds={"max_latency_median": 20.0,
                              "max_latency_p95": 40.0}),
+        # User-default buffer/jitter matrix.  The telemetry fill bound is a
+        # deterministic guard against re-introducing an extra "safety packet"
+        # of buffering: steady pre-consume fill is (jitter + 1) * buffer.
+        Scenario("latency_clean_256_j2", "clean", duration=8, buffer=256, jitter=2,
+                 marker_every_ms=500, expect="latency",
+                 thresholds={"max_latency_median": 20.0,
+                             "max_latency_p95": 40.0,
+                             "max_median_fill_frames": (2 + 1) * 256 + 64,
+                             "min_packet_samples": 100}),
+        Scenario("latency_clean_256_j2_drift", "clean", duration=8, buffer=256,
+                 jitter=2, drift_comp=True, marker_every_ms=500, expect="latency",
+                 thresholds={"max_latency_median": 20.0,
+                             "max_latency_p95": 40.0,
+                             "max_median_fill_frames": (2 + 1) * 256 + 64,
+                             "min_packet_samples": 100}),
+        Scenario("latency_wifi_256_j2", "wifi", duration=8, buffer=256, jitter=2,
+                 marker_every_ms=500, expect="latency",
+                 thresholds={"max_latency_median": 20.0,
+                             "max_latency_p95": 40.0,
+                             "max_median_fill_frames": (2 + 2) * 256 + 64,
+                             "min_packet_samples": 100}),
+        Scenario("latency_wifi_256_j2_drift", "wifi", duration=8, buffer=256,
+                 jitter=2, drift_comp=True, marker_every_ms=500, expect="latency",
+                 thresholds={"max_latency_median": 20.0,
+                             "max_latency_p95": 40.0,
+                             "max_median_fill_frames": (2 + 2) * 256 + 64,
+                             "min_packet_samples": 100}),
+        # 0 ppm, lossy, buffer 256: catches concealment-length bugs and
+        # packet-size imbalance at the MTU boundary without drift-comp hiding
+        # or causing buffer growth.
+        Scenario("buffer_256_wifi_0ppm", "wifi", duration=8, buffer=256, jitter=2,
+                 plc=True, probe="noise_bw", expect="impaired",
+                 thresholds={"max_median_fill_frames": (2 + 2) * 256 + 64,
+                             "max_abs_buffer_drift_ppm": 150.0,
+                             "min_packet_samples": 100}),
+        # Non-MTU-divisible blocks: old splitting produced 240+1 and
+        # 240+240+1; losing the tiny tail injected a full concealment block.
+        Scenario("buffer_241_wifi_0ppm", "wifi", duration=8, buffer=241, jitter=2,
+                 plc=True, probe="noise_bw", expect="impaired",
+                 thresholds={"max_median_fill_frames": (2 + 2) * 241 + 64,
+                             "max_abs_buffer_drift_ppm": 150.0,
+                             "min_packet_samples": 100}),
+        Scenario("buffer_481_wifi_0ppm", "wifi", duration=8, buffer=481, jitter=2,
+                 plc=True, probe="noise_bw", expect="impaired",
+                 thresholds={"max_median_fill_frames": (2 + 2) * 481 + 64,
+                             "max_abs_buffer_drift_ppm": 150.0,
+                             "min_packet_samples": 140}),
         Scenario("lan", "lan", duration=6, expect="clean"),
         Scenario("wifi_no_plc", "wifi", duration=8, probe="noise_bw", expect="control"),
         Scenario("lossy_nofec", "lossy", duration=8, probe="noise_bw", expect="control"),
@@ -461,8 +517,7 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     # High-rate telemetry is only needed for diagnostics.  Avoid adding file
     # writes to the callback path on ordinary quick scenarios, especially on
     # slower hosted macOS runners.
-    if (sc.drift_comp or sc.marker_every_ms > 0
-            or sc.expect in ("drift", "drift_pitch", "drift_measure", "buffer", "diagnose", "degradation")):
+    if needs_telemetry(sc):
         common["ULLLAS_TEST_TELEMETRY"] = str(case_dir / "receiver_telemetry.jsonl")
     env_rx = dict(os.environ, **common)
     env_rx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 4.5:.3f}"
@@ -764,8 +819,7 @@ def run_multi_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                     "ULLLAS_TEST_AUDIO_STATS": str(case_dir / f"receiver_{idx}.audio.json"),
                     "ULLLAS_TEST_READY": str(case_dir / f"receiver_{idx}.ready"),
                     "ULLLAS_TEST_RX_CLOCK_PPM": f"{sc.rx_clock_ppm:.3f}"})
-        if (sc.drift_comp or sc.marker_every_ms > 0
-                or sc.expect in ("drift", "drift_pitch", "drift_measure", "buffer", "diagnose", "degradation")):
+        if needs_telemetry(sc):
             env["ULLLAS_TEST_TELEMETRY"] = str(case_dir / f"receiver_{idx}.telemetry.jsonl")
         env["ULLLAS_TEST_WAV_OUT"] = str(case_dir / f"received_{idx}.wav")
         env["ULLLAS_TEST_STATS"] = str(case_dir / f"receiver_{idx}.stats.json")
@@ -1086,6 +1140,50 @@ def _coverage_floor(sc: Scenario, m: dict[str, Any]) -> float:
     return max(1.0, sc.duration - 0.25)
 
 
+def _telemetry_checks(sc: Scenario, m: dict[str, Any], reasons: list[str],
+                      require_target: bool) -> None:
+    wants_fill = any(k in sc.thresholds for k in
+                     ("max_median_fill_frames", "max_abs_buffer_drift_ppm"))
+    if not require_target and not wants_fill:
+        return
+    tm = m.get("buffer_telemetry") or {}
+    if not tm.get("telemetry_available"):
+        reasons.append("buffer telemetry missing")
+        return
+    if require_target:
+        expected_jitter = sc.jitter
+        if sc.fec > 0 and expected_jitter < sc.fec + 1:
+            expected_jitter = sc.fec + 1
+        expected_target = expected_jitter * sc.buffer
+        # Matches the tiny-buffer floor in run_receiver (DRIFT_SRC_TAPS + 2).
+        if sc.drift_comp and expected_target < 18:
+            expected_target = 18
+        actual_target = float(tm.get("target_frames", 0) or 0)
+        if abs(actual_target - expected_target) > 0.5:
+            reasons.append(f"telemetry target {actual_target:.0f} frames != "
+                           f"configured {expected_target} frames")
+    limit_fill = sc.thresholds.get("max_median_fill_frames")
+    if limit_fill is not None:
+        fill = tm.get("median_total_after_settle")
+        if fill is None or float(fill) > float(limit_fill):
+            reasons.append(f"median buffer fill {fill} > {limit_fill} frames")
+    limit_drift = sc.thresholds.get("max_abs_buffer_drift_ppm")
+    if limit_drift is not None:
+        drift = tm.get("buffer_drift_ppm")
+        if drift is None or abs(float(drift)) > float(limit_drift):
+            reasons.append(f"buffer drift {drift} ppm > {limit_drift} ppm")
+    limit_empty = sc.thresholds.get("max_empty_after_settle")
+    if limit_empty is not None:
+        empty = int(tm.get("empty_after_settle", 0) or 0)
+        if empty > int(limit_empty):
+            reasons.append(f"buffer emptied {empty} time(s) after settle > {int(limit_empty)}")
+    limit_under = sc.thresholds.get("max_underruns_after_settle")
+    if limit_under is not None:
+        under = int(tm.get("underruns_after_settle", 0) or 0)
+        if under > int(limit_under):
+            reasons.append(f"receiver underruns after settle {under} > {int(limit_under)}")
+
+
 def _common_checks(sc: Scenario, m: dict[str, Any], reasons: list[str]) -> None:
     if sc.expect == "silent":
         return
@@ -1198,6 +1296,12 @@ def _netem_checks(sc: Scenario, m: dict[str, Any], reasons: list[str]) -> None:
         if (dropped or duplicated or int(n.get("reordered", 0) or 0)) \
                 and sc.sender_kill_at is None and sc.proxy_kill_at is None:
             reasons.append("clean profile unexpectedly impaired packets")
+    min_pkt = sc.thresholds.get("min_packet_samples")
+    if min_pkt is not None:
+        actual_min = int(n.get("min_num_samples", 0) or 0)
+        if actual_min < int(min_pkt):
+            reasons.append(f"netem saw tiny packets: min num_samples {actual_min} "
+                           f"< {int(min_pkt)}")
 
 
 def _fec_checks(sc: Scenario, m: dict[str, Any], reasons: list[str]) -> None:
@@ -1285,6 +1389,7 @@ def evaluate(sc: Scenario, m: dict[str, Any], process_failures: list[str]) -> tu
                 m[key] = parent[key]
 
     _common_checks(sc, m, reasons)
+    _telemetry_checks(sc, m, reasons, require_target=(sc.expect == "latency"))
     stats = m.get("receiver_stats") or {}
 
     if sc.expect == "latency":

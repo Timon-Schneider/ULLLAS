@@ -266,5 +266,49 @@ class OracleSelfTests(unittest.TestCase):
         self.assertTrue(any("markers" in r for r in reasons), reasons)
 
 
+class LatencyGuardSelfTests(unittest.TestCase):
+    def test_telemetry_target_and_fill_guards(self) -> None:
+        sc = rs.Scenario("latency_guard", "clean", duration=8, buffer=256,
+                         jitter=2, drift_comp=True, expect="latency",
+                         thresholds={"max_median_fill_frames": 832})
+        good = {"buffer_telemetry": {
+            "telemetry_available": True, "target_frames": 512.0,
+            "median_total_after_settle": 768.0, "buffer_drift_ppm": 0.0,
+        }}
+        reasons: list[str] = []
+        rs._telemetry_checks(sc, good, reasons, require_target=True)
+        self.assertEqual(reasons, [])
+
+        # The old drift-comp extra packet reported target 784 and stayed at
+        # ~1024 frames of pre-consume fill; both must be visible.
+        bad = {"buffer_telemetry": {
+            "telemetry_available": True, "target_frames": 784.0,
+            "median_total_after_settle": 1024.0, "buffer_drift_ppm": 0.0,
+        }}
+        reasons = []
+        rs._telemetry_checks(sc, bad, reasons, require_target=True)
+        self.assertTrue(any("target" in r for r in reasons), reasons)
+        self.assertTrue(any("fill" in r for r in reasons), reasons)
+
+    def test_packet_size_guard(self) -> None:
+        sc = rs.Scenario("packet_guard", "clean", duration=8, buffer=256,
+                         jitter=2, expect="impaired",
+                         thresholds={"min_packet_samples": 100})
+        m = {"netem_stats": {
+            "role": "netem", "profile": "clean", "received": 100, "sent": 100,
+            "dropped_loss": 0, "dropped_burst": 0, "dropped_blackout": 0,
+            "dropped_outage": 0, "dropped_mute": 0, "duplicated": 0,
+            "corrupted": 0, "truncated": 0, "reordered": 0,
+            "min_num_samples": 16,
+        }}
+        reasons: list[str] = []
+        rs._netem_checks(sc, m, reasons)
+        self.assertTrue(any("tiny packets" in r for r in reasons), reasons)
+        m["netem_stats"]["min_num_samples"] = 128
+        reasons = []
+        rs._netem_checks(sc, m, reasons)
+        self.assertEqual(reasons, [])
+
+
 if __name__ == "__main__":
     unittest.main()

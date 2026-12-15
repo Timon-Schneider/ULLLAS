@@ -147,6 +147,22 @@ class Stats:
         self.blackout_events = 0
         self.outage_events = 0
         self.last_sent_seq: Optional[int] = None
+        # Wire-format packet size telemetry.  The sender must split large
+        # audio blocks into balanced chunks (not e.g. 240+16 frames).
+        self.min_num_samples = 0
+        self.max_num_samples = 0
+        self.sum_num_samples = 0
+        self.sample_packets = 0
+
+    def observe_samples(self, num_samples: int) -> None:
+        if num_samples <= 0:
+            return
+        if self.min_num_samples == 0 or num_samples < self.min_num_samples:
+            self.min_num_samples = num_samples
+        if num_samples > self.max_num_samples:
+            self.max_num_samples = num_samples
+        self.sum_num_samples += num_samples
+        self.sample_packets += 1
 
     def drop(self, kind: str, seq: Optional[int]) -> None:
         setattr(self, f"dropped_{kind}", getattr(self, f"dropped_{kind}") + 1)
@@ -156,6 +172,7 @@ class Stats:
     def as_dict(self) -> dict:
         d = dict(self.__dict__)
         d["mean_delay_ms"] = (self.sum_delay_ms / self.sent) if self.sent else 0.0
+        d["mean_num_samples"] = (self.sum_num_samples / self.sample_packets) if self.sample_packets else 0.0
         return d
 
 
@@ -242,6 +259,8 @@ class Emulator:
         self.stats.received += 1
         hdr = parse_ullb(data)
         seq = hdr["seq"] if hdr else None
+        if hdr:
+            self.stats.observe_samples(int(hdr.get("num_samples", 0) or 0))
 
         blocked, kind = self.blackout_now(t)
         if blocked:
