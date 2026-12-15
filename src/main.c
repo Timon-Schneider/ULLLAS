@@ -379,7 +379,14 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
     if (avail > st->buf_max) st->buf_max = avail;
 
     if (!st->started) {
-        if (avail >= (size_t)st->jitter_target_frames) {
+        /* Prime the configured jitter target plus the first output block:
+         * the callback immediately consumes one block, so without this the
+         * steady-state ring would hold one packet less than configured and a
+         * single delayed packet could cause an underrun.  Drift mode already
+         * includes its safety packet in jitter_target_frames. */
+        size_t start_frames = (size_t)st->jitter_target_frames;
+        if (!st->drift_comp_enabled) start_frames += (size_t)nframes;
+        if (avail >= start_frames) {
             st->started = 1;
         } else {
             for (int ch = 0; ch < st->channels; ch++) {
