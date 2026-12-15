@@ -17,6 +17,7 @@ tests/
     ├── analyze_audio.py    objective audio-quality metrics
     ├── run_suite.py        end-to-end scenario runner + report
     ├── compare_reports.py  before/after metric comparison
+    ├── drift_bench.py      clock-drift stress benchmark (ramps, combined ±3000 ppm, large buffers)
     └── fuzz_udp.py         black-box UDP protocol fuzzer
 ```
 
@@ -226,6 +227,18 @@ python tests/tools/compare_reports.py \
   --after  tests/out/after/results.json
 ```
 
+For dedicated drift-stability stress runs (constant/opposite ±1500 ppm clocks,
+±3000 ppm combined error, 100 ppm/s thermal ramps, 2048-frame buffers and a
+30 s soak), run the same real pipeline with:
+
+```bash
+python tests/tools/drift_bench.py --binary build/ulllas_test.exe \
+  --out tests/out/drift_bench/after
+```
+
+It reports buffer-fill centre/drift, SRC ratio ripple and tracking error,
+underruns/empty events, pitch wobble and audio fidelity for each scenario.
+
 The table includes grade, segmental SNR, dropouts, clicks, pitch, buffer empty
 events, buffer minimum and marker latency.
 
@@ -289,7 +302,9 @@ These are only read when `ulllas_test` is built with `ULLLAS_TEST_BACKEND`
 | `ULLLAS_TEST_TX_CLOCK_PPM` | sender clock error; positive = faster |
 | `ULLLAS_TEST_RX_CLOCK_PPM` | receiver clock error; positive = faster |
 | `ULLLAS_TEST_CLOCK_PPM` | fallback for both clock roles |
-| `ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S` | gradual clock change (thermal drift) |
+| `ULLLAS_TEST_TX_CLOCK_RAMP_PPM_PER_S` | sender gradual clock change (thermal drift) |
+| `ULLLAS_TEST_RX_CLOCK_RAMP_PPM_PER_S` | receiver gradual clock change |
+| `ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S` | fallback ramp for both clock roles |
 | `ULLLAS_TEST_TELEMETRY` | receiver buffer/ratio JSONL telemetry |
 | `ULLLAS_TEST_AUDIO_STATS` | actual callback rate/clock summary JSON |
 | `ULLLAS_TEST_MARKER_EVERY_MS` | inject a latency marker click every N ms |

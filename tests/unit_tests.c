@@ -775,6 +775,39 @@ static void test_drift_src_fidelity(void) {
         drift_src_destroy(&rs);
     }
 
+    /* Large receiver blocks (e.g. 2048 frames) need an explicitly sized
+     * staging FIFO and must produce a full block without starvation. */
+    {
+        DriftSrc big;
+        drift_src_init_capacity(&big, 2, 8192);
+        CHECK(big.buf != NULL);
+        drift_src_set_ratio(&big, 1.0015);
+        int32_t *big_in = (int32_t *)calloc(4096u * 2u, sizeof(int32_t));
+        int32_t *big_l  = (int32_t *)calloc(2048u, sizeof(int32_t));
+        int32_t *big_r  = (int32_t *)calloc(2048u, sizeof(int32_t));
+        CHECK(big_in && big_l && big_r);
+        for (int i = 0; i < 4096; i++) {
+            big_in[2 * i]     = (int32_t)(sin(2.0 * 3.141592653589793 * 440.0 * i / 48000.0) * 5e8);
+            big_in[2 * i + 1] = (int32_t)(sin(2.0 * 3.141592653589793 * 880.0 * i / 48000.0) * 5e8);
+        }
+        drift_src_push(&big, big_in, 4096);
+        int32_t *big_outp[2] = {big_l, big_r};
+        produced = 0;
+        consumed = drift_src_process(&big, big_outp, 2048, &produced);
+        CHECK(produced == 2048);
+        CHECK(consumed > 0 && consumed <= 4096);
+        int64_t el = 0, er = 0;
+        for (int i = 0; i < 2048; i++) {
+            el += llabs((long long)big_l[i]);
+            er += llabs((long long)big_r[i]);
+        }
+        CHECK(el > 0 && er > 0);
+        free(big_in);
+        free(big_l);
+        free(big_r);
+        drift_src_destroy(&big);
+    }
+
     drift_src_destroy(&s);
 }
 

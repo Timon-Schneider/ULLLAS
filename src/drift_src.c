@@ -59,10 +59,11 @@ static size_t next_pow2(size_t n)
     return p;
 }
 
-void drift_src_init(DriftSrc *s, int channels)
+void drift_src_init_capacity(DriftSrc *s, int channels, size_t min_frames)
 {
     ensure_coeff();
-    size_t cap = next_pow2((size_t)DRIFT_SRC_FIFO);
+    if (min_frames < (size_t)DRIFT_SRC_FIFO) min_frames = (size_t)DRIFT_SRC_FIFO;
+    size_t cap = next_pow2(min_frames);
     memset(s, 0, sizeof(*s));
     s->buf       = (int32_t *)calloc(cap * (size_t)(channels > 0 ? channels : 1), sizeof(int32_t));
     s->mask      = cap - 1;
@@ -72,6 +73,11 @@ void drift_src_init(DriftSrc *s, int channels)
     s->read_idx  = 0;
     s->read_frac = 0.0;
     s->avail     = 0;
+}
+
+void drift_src_init(DriftSrc *s, int channels)
+{
+    drift_src_init_capacity(s, channels, (size_t)DRIFT_SRC_FIFO);
 }
 
 void drift_src_destroy(DriftSrc *s)

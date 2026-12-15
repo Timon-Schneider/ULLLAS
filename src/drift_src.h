@@ -28,6 +28,9 @@ typedef struct {
 } DriftSrc;
 
 void   drift_src_init(DriftSrc *s, int channels);
+/* Same as drift_src_init but guarantees room for at least `min_frames`
+ * buffered input frames (larger receiver block sizes need a larger FIFO). */
+void   drift_src_init_capacity(DriftSrc *s, int channels, size_t min_frames);
 void   drift_src_destroy(DriftSrc *s);
 void   drift_src_reset(DriftSrc *s);
 void   drift_src_set_ratio(DriftSrc *s, double ratio);

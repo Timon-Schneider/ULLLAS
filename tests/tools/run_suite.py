@@ -61,6 +61,8 @@ class Scenario:
     drift_comp: bool = False
     tx_clock_ppm: float = 0.0
     rx_clock_ppm: float = 0.0
+    tx_clock_ramp_ppm_per_s: float = 0.0
+    rx_clock_ramp_ppm_per_s: float = 0.0
     marker_every_ms: float = 0.0
     probe: str = "tones"
     input_dtype: str = "float32"
@@ -522,10 +524,14 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     env_rx = dict(os.environ, **common)
     env_rx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 4.5:.3f}"
     env_rx["ULLLAS_TEST_RX_CLOCK_PPM"] = f"{sc.rx_clock_ppm:.3f}"
+    if sc.rx_clock_ramp_ppm_per_s:
+        env_rx["ULLLAS_TEST_RX_CLOCK_RAMP_PPM_PER_S"] = f"{sc.rx_clock_ramp_ppm_per_s:.3f}"
     env_rx["ULLLAS_TEST_READY"] = str(case_dir / "receiver.ready")
     env_tx = dict(os.environ, **common)
     env_tx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 2.5:.3f}"
     env_tx["ULLLAS_TEST_TX_CLOCK_PPM"] = f"{sc.tx_clock_ppm:.3f}"
+    if sc.tx_clock_ramp_ppm_per_s:
+        env_tx["ULLLAS_TEST_TX_CLOCK_RAMP_PPM_PER_S"] = f"{sc.tx_clock_ramp_ppm_per_s:.3f}"
     env_tx["ULLLAS_TEST_WAV_OUT"] = ""
     env_tx["ULLLAS_TEST_STATS"] = str(case_dir / "sender_stats.json")
     env_tx["ULLLAS_TEST_STATS_JSONL"] = str(case_dir / "sender_stats.jsonl")

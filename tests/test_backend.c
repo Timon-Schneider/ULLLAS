@@ -19,6 +19,7 @@
  *   ULLLAS_TEST_RX_CLOCK_PPM receiver clock error (positive = faster)
  *   ULLLAS_TEST_CLOCK_PPM    fallback for both roles
  *   ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S  gradual clock change (temperature drift)
+ *   ULLLAS_TEST_TX_CLOCK_RAMP_PPM_PER_S / RX_*  role-specific clock ramp
  *   ULLLAS_TEST_AUDIO_STATS  actual callback/frame/clock summary JSON
  *   ULLLAS_TEST_MARKER_EVERY_MS  inject a click every N ms (latency probe)
  *   ULLLAS_TEST_MARKER_EVENTS    sender click wall-clock event log
@@ -726,7 +727,9 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     tb->clock_scale = 1.0 - tb->clock_ppm * 1e-6;
     if (tb->clock_scale < 0.5) tb->clock_scale = 0.5;
     if (tb->clock_scale > 1.5) tb->clock_scale = 1.5;
-    const char *ramp = getenv("ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S");
+    const char *ramp = getenv(tb->is_sender ? "ULLLAS_TEST_TX_CLOCK_RAMP_PPM_PER_S"
+                                            : "ULLLAS_TEST_RX_CLOCK_RAMP_PPM_PER_S");
+    if (!ramp || !*ramp) ramp = getenv("ULLLAS_TEST_CLOCK_RAMP_PPM_PER_S");
     tb->clock_ramp_ppm_per_s = ramp && *ramp ? atof(ramp) : 0.0;
 
     const char *jit_ms = getenv("ULLLAS_TEST_JITTER_MS");

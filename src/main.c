@@ -59,24 +59,262 @@ static double mono_seconds(void) {
 #endif
 }
 
-/* Least-squares rate estimator used for clock-drift feed-forward.  Fitting
- * many packet timestamps (rather than comparing two endpoints) averages out
- * network/scheduler jitter enough to resolve tens of ppm. */
-#define RATE_WINDOW 512
+/* Time-windowed least-squares clock-rate estimator.
+ *
+ * The original estimator kept a fixed 512-sample window and required 256
+ * samples.  That made its latency proportional to buffer size (a 4096-frame
+ * buffer at 48 kHz took >40 s to produce its first estimate).  This version
+ * uses a fixed wall-clock window, decimates high-rate streams to a bounded
+ * sample count, and rejects timing outliers before the final least-squares
+ * fit.  The resulting estimate is independent of callback/buffer size and
+ * still tracks thermal clock ramps quickly. */
+#define RATE_WINDOW_S       4.0
+#define RATE_MIN_SPAN_S     0.25
+#define RATE_MIN_POINTS     8
+#define RATE_MIN_INTERVAL_S 0.008
+#define RATE_RECALC_S       0.10
+#define RATE_MAX_POINTS     512
+
 typedef struct {
-    double t[RATE_WINDOW];
-    double f[RATE_WINDOW];
+    double t[RATE_MAX_POINTS];
+    double f[RATE_MAX_POINTS];
+    int    head;           /* oldest slot when count == RATE_MAX_POINTS */
     int    count;
-    int    idx;
-    int    since_calc;
     double last_f;
+    double last_sample_t;
+    double last_calc_t;
     double rate;
+    double slope_unc_ppm;
     int    valid;
 } RateEstimator;
 
 static void rate_reset(RateEstimator *e) {
     memset(e, 0, sizeof(*e));
-    e->rate = 1.0;
+    e->rate          = 1.0;
+    e->last_sample_t = -1e300;
+    e->last_calc_t   = -1e300;
+}
+
+static int cmp_double_asc(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static double median_inplace(double *v, int n) {
+    qsort(v, (size_t)n, sizeof(double), cmp_double_asc);
+    if (n & 1) return v[n / 2];
+    return 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+/* Fit y = a + b*u (+ c*u^2) by least squares.   The linear model has lower
+ * noise on short/clean windows; the quadratic term is enabled once the
+ * window is long enough and removes the lag of a linear clock ramp. */
+static int fit_model(const double *u, const double *y, int n, int quadratic,
+                     double *a_out, double *b_out, double *c_out,
+                     double *var_factor_out) {
+    if (n < RATE_MIN_POINTS) return -1;
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0;
+    double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+    for (int i = 0; i < n; i++) {
+        double ui = u[i];
+        double u2 = ui * ui;
+        double yi = y[i];
+        s0 += 1.0;
+        s1 += ui;
+        s2 += u2;
+        s3 += u2 * ui;
+        s4 += u2 * u2;
+        t0 += yi;
+        t1 += ui * yi;
+        t2 += u2 * yi;
+    }
+    if (!quadratic) {
+        double det = s0 * s2 - s1 * s1;
+        if (fabs(det) < 1e-12) return -1;
+        double b = (s0 * t1 - s1 * t0) / det;
+        double a = (t0 - b * s1) / s0;
+        *a_out = a;
+        *b_out = b;
+        *c_out = 0.0;
+        if (var_factor_out) *var_factor_out = s0 / det;
+        return 0;
+    }
+    double m[3][4] = {
+        {s0, s1, s2, t0},
+        {s1, s2, s3, t1},
+        {s2, s3, s4, t2},
+    };
+    for (int col = 0; col < 3; col++) {
+        int pivot = col;
+        double best = fabs(m[col][col]);
+        for (int r = col + 1; r < 3; r++) {
+            double v = fabs(m[r][col]);
+            if (v > best) {
+                best  = v;
+                pivot = r;
+            }
+        }
+        if (best < 1e-12) return -1;
+        if (pivot != col) {
+            for (int c = col; c < 4; c++) {
+                double tmp = m[col][c];
+                m[col][c] = m[pivot][c];
+                m[pivot][c] = tmp;
+            }
+        }
+        double inv = 1.0 / m[col][col];
+        for (int r = col + 1; r < 3; r++) {
+            double f = m[r][col] * inv;
+            for (int c = col; c < 4; c++) m[r][c] -= f * m[col][c];
+        }
+    }
+    double coef[3];
+    for (int r = 2; r >= 0; r--) {
+        double v = m[r][3];
+        for (int c = r + 1; c < 3; c++) v -= m[r][c] * coef[c];
+        coef[r] = v / m[r][r];
+    }
+    double det3 = s0 * (s2 * s4 - s3 * s3) -
+                  s1 * (s1 * s4 - s2 * s3) +
+                  s2 * (s1 * s3 - s2 * s2);
+    if (fabs(det3) < 1e-12) return -1;
+    *a_out = coef[0];
+    *b_out = coef[1];
+    *c_out = coef[2];
+    if (var_factor_out) *var_factor_out = (s0 * s4 - s2 * s2) / det3;
+    return 0;
+}
+
+static void rate_compute(RateEstimator *e, double now, double nominal_rate) {
+    if (e->count < RATE_MIN_POINTS || nominal_rate <= 0.0) return;
+
+    int    start  = (e->count < RATE_MAX_POINTS) ? 0 : e->head;
+    double cutoff = now - RATE_WINDOW_S;
+    double u[RATE_MAX_POINTS];
+    double y[RATE_MAX_POINTS];
+
+    int    n = 0;
+    double t_first = 0.0, t_last = 0.0;
+    double y0 = 0.0;
+    for (int i = 0; i < e->count; i++) {
+        int    k  = (start + i) % RATE_MAX_POINTS;
+        double tt = e->t[k];
+        if (tt < cutoff || tt > now) continue;
+        if (n == 0) {
+            t_first = tt;
+            y0      = e->f[k];
+        }
+        t_last   = tt;
+        /* Normalised u in [-1, 0], with u=0 at the newest sample so the
+         * quadratic coefficient removes the lag of a linear clock ramp. */
+        u[n] = (tt - now) / RATE_WINDOW_S;
+        y[n] = e->f[k] - y0;
+        n++;
+    }
+    if (n < RATE_MIN_POINTS || (t_last - t_first) < RATE_MIN_SPAN_S) return;
+
+    double span = t_last - t_first;
+    double a = 0.0, b = 0.0, c = 0.0;
+    double var_factor = 0.0;
+    int quadratic = 0;
+    if (fit_model(u, y, n, 0, &a, &b, &c, &var_factor) != 0) return;
+    if (span >= 1.0 && n > 4) {
+        double aq = 0.0, bq = 0.0, cq = 0.0;
+        double qf = 0.0;
+        if (fit_model(u, y, n, 1, &aq, &bq, &cq, &qf) == 0) {
+            double rss_lin = 0.0, rss_quad = 0.0;
+            for (int i = 0; i < n; i++) {
+                double ui = u[i];
+                double rl = y[i] - (a + b * ui);
+                double rq = y[i] - (aq + bq * ui + cq * ui * ui);
+                rss_lin  += rl * rl;
+                rss_quad += rq * rq;
+            }
+            double denom = rss_quad > 1e-12 ? rss_quad : 1e-12;
+            double f_stat = ((rss_lin - rss_quad) / 1.0) /
+                            (denom / (double)(n - 3));
+            /* Use the quadratic term only when it explains a statistically
+             * significant trend (a real clock ramp).  For constant clocks
+             * the linear fit has lower slope noise. */
+            if (f_stat > 25.0) {
+                quadratic = 1;
+                a = aq;
+                b = bq;
+                c = cq;
+                var_factor = qf;
+            }
+        }
+    }
+
+    /* One-pass outlier guard: only pay for a robust median/MAD refit when
+     * a sample is far outside the normal residual spread (e.g. a delayed
+     * packet or a scheduler stall).  Clean/ramping streams stay O(N). */
+    if (n >= 16) {
+        double max_abs = 0.0, sumsq = 0.0;
+        for (int i = 0; i < n; i++) {
+            double ui = u[i];
+            double r = y[i] - (a + b * ui + c * ui * ui);
+            double ar = fabs(r);
+            if (ar > max_abs) max_abs = ar;
+            sumsq += r * r;
+        }
+        double rms = sqrt(sumsq / (double)n);
+        if (max_abs > 5.0 * rms + 1.0) {
+            double scratch[RATE_MAX_POINTS];
+            for (int i = 0; i < n; i++) {
+                double ui = u[i];
+                scratch[i] = y[i] - (a + b * ui + c * ui * ui);
+            }
+            double med = median_inplace(scratch, n);
+            for (int i = 0; i < n; i++) scratch[i] = fabs(scratch[i] - med);
+            double mad = median_inplace(scratch, n);
+            double thresh = 8.0 * 1.4826 * mad;
+            if (thresh < 1.0) thresh = 1.0;
+
+            int kept = 0;
+            for (int i = 0; i < n; i++) {
+                double ui = u[i];
+                double r = y[i] - (a + b * ui + c * ui * ui);
+                if (fabs(r) > thresh) continue;
+                u[kept] = ui;
+                y[kept] = y[i];
+                kept++;
+            }
+            if (kept >= RATE_MIN_POINTS) {
+                double na, nb, nc, nvf;
+                if (fit_model(u, y, kept, quadratic, &na, &nb, &nc, &nvf) == 0) {
+                    a = na;
+                    b = nb;
+                    c = nc;
+                    var_factor = nvf;
+                    n = kept;
+                }
+            }
+        }
+    }
+
+    double rss = 0.0;
+    for (int i = 0; i < n; i++) {
+        double ui = u[i];
+        double r = y[i] - (a + b * ui + c * ui * ui);
+        rss += r * r;
+    }
+    int params = quadratic ? 3 : 2;
+    double dof = (double)(n - params);
+    double sigma2 = dof > 0.0 ? rss / dof : 0.0;
+
+    /* dy/dt at the newest sample (u = 0) is b / RATE_WINDOW_S. */
+    double slope = b / RATE_WINDOW_S;
+    double r = slope / nominal_rate;
+    if (r > 0.9 && r < 1.1) {
+        double sigma_slope = (var_factor > 0.0 && sigma2 > 0.0)
+                                 ? sqrt(sigma2 * var_factor) / RATE_WINDOW_S
+                                 : 0.0;
+        e->rate           = r;
+        e->slope_unc_ppm  = sigma_slope / nominal_rate * 1e6;
+        e->valid          = 1;
+    }
 }
 
 static void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal_rate) {
@@ -85,40 +323,46 @@ static void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal
      * it rather than throwing away the whole rate estimate.  A real sender
      * restart resets the estimator explicitly in rx_reset_stream(). */
     if (e->count > 0 && f <= e->last_f) return;
-    e->t[e->idx] = t;
-    e->f[e->idx] = f;
-    e->idx       = (e->idx + 1) % RATE_WINDOW;
-    if (e->count < RATE_WINDOW) e->count++;
     e->last_f = f;
-    e->since_calc++;
 
-    if (e->count >= 256 && e->since_calc >= 32) {
-        e->since_calc = 0;
-        int    n    = e->count;
-        double st   = 0.0, sf = 0.0;
-        for (int i = 0; i < n; i++) {
-            int k = (e->idx - n + i + RATE_WINDOW) % RATE_WINDOW;
-            st += e->t[k];
-            sf += e->f[k];
-        }
-        double mt = st / (double)n;
-        double mf = sf / (double)n;
-        double cov = 0.0, var = 0.0;
-        for (int i = 0; i < n; i++) {
-            int    k = (e->idx - n + i + RATE_WINDOW) % RATE_WINDOW;
-            double dt = e->t[k] - mt;
-            cov += dt * (e->f[k] - mf);
-            var += dt * dt;
-        }
-        if (var > 1e-9 && nominal_rate > 0.0) {
-            double r = (cov / var) / nominal_rate;
-            if (r > 0.9 && r < 1.1) {
-                e->rate  = r;
-                e->valid = 1;
+    /* Keep the stored series strictly increasing in wall time. */
+    if (e->count == 0 || t > e->last_sample_t) {
+        if (e->count == 0 || (t - e->last_sample_t) >= RATE_MIN_INTERVAL_S) {
+            int idx;
+            if (e->count < RATE_MAX_POINTS) {
+                idx = e->count;
+                e->count++;
+            } else {
+                idx = e->head;
+                e->head = (e->head + 1) % RATE_MAX_POINTS;
             }
+            e->t[idx] = t;
+            e->f[idx] = f;
+            e->last_sample_t = t;
         }
     }
+
+    if ((t - e->last_calc_t) >= RATE_RECALC_S) {
+        rate_compute(e, t, nominal_rate);
+        e->last_calc_t = t;
+    }
 }
+
+/* Drift-control loop constants (all time constants in seconds, independent
+ * of sample rate and buffer size).  The deadband is expressed as a fraction
+ * of one sender block: asynchronous SRC consumption versus packet-quantised
+ * arrival hatches a natural one-block sawtooth in FIFO fill that must not be
+ * mistaken for clock drift. */
+#define DRIFT_BUF_TAU_S             1.00
+#define DRIFT_FEED_TAU_S            0.25
+#define DRIFT_FEED_SLOW_TAU_S       1.50
+#define DRIFT_FEED_MAX_UNC_PPM      60.0
+#define DRIFT_P_TAU_S               3.00
+#define DRIFT_RATIO_TAU_S           0.15
+#define DRIFT_MAX_RATIO_DEV         0.02
+#define DRIFT_RATIO_SLEW_PER_S      0.01
+#define DRIFT_FEED_SNAP             50e-6
+#define DRIFT_BUF_DEADBAND_FRAC     0.80
 
 /*
  * v2 architecture:
@@ -296,6 +540,9 @@ typedef struct {
     RateEstimator   rx_rate;
     uint64_t        audio_frames;
     double          buf_smooth;
+    double          feed_smooth;
+    int             drift_ctrl_init;
+    int             drift_feed_ready;
     int32_t        *src_buf;
     size_t          src_buf_frames;
 
@@ -366,10 +613,12 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
         fprintf(st->telemetry,
                 "{\"t\":%.6f,\"abs\":%.6f,\"frame\":%llu,\"nframes\":%d,\"avail\":%zu,\"fifo\":%zu,"
                 "\"total\":%zu,\"target\":%d,\"started\":%d,\"drift\":%d,\"ratio\":%.9f,"
-                "\"tx_rate\":%.9f,\"rx_rate\":%.9f,\"underruns\":%d,\"src_starved\":%llu}\n",
+                "\"tx_rate\":%.9f,\"rx_rate\":%.9f,\"tx_unc\":%.3f,\"rx_unc\":%.3f,"
+                "\"underruns\":%d,\"src_starved\":%llu}\n",
                 now - st->telemetry_start, now, (unsigned long long)st->telemetry_frames, nframes,
                 avail, fifo, avail + fifo, st->jitter_target_frames, st->started,
                 st->drift_comp_enabled, st->src_ratio, st->tx_rate.rate, st->rx_rate.rate,
+                st->tx_rate.slope_unc_ppm, st->rx_rate.slope_unc_ppm,
                 st->underruns, (unsigned long long)st->src_starved);
         st->telemetry_lines++;
     }
@@ -404,10 +653,17 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
             drift_src_reset(&st->src);
             st->src_ratio         = 1.0;
             st->buf_smooth        = (double)st->jitter_target_frames + (double)nframes;
+            st->feed_smooth       = 1.0;
+            st->drift_ctrl_init   = 0;
+            st->drift_feed_ready  = 0;
             st->src_reset_pending = 0;
         }
 
         {
+            const double max_dev  = DRIFT_MAX_RATIO_DEV;
+            const double sample_rate = (double)st->sample_rate;
+            double dt = (sample_rate > 0.0) ? ((double)nframes / sample_rate) : 0.0;
+
             /* `avail` is measured before this callback consumes its output
              * block, so the steady-state total includes the newly arrived
              * packet on top of the configured jitter target.  Targeting the
@@ -418,39 +674,90 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
              * the ring alone makes the controller think the buffer is always
              * empty, so it keeps raising the ratio and bends the pitch. */
             double buffered = (double)avail + (double)drift_src_avail(&st->src);
-            st->buf_smooth = st->buf_smooth * 0.997 + buffered * 0.003;
 
-            /* Feed-forward the measured sender/receiver clock ratio.  Tiny
-             * estimator noise around unity is snapped to exactly 1.0 so a
-             * clean 0 ppm stream stays bit-exact through the SRC. */
-            double feed = 1.0;
+            if (!st->drift_ctrl_init) {
+                st->buf_smooth       = buffered;
+                st->feed_smooth      = 1.0;
+                st->drift_feed_ready = 0;
+                st->drift_ctrl_init  = 1;
+            }
+
+            /* Time-based low-pass on the total buffered audio.  Its time
+             * constant is independent of sample rate and buffer size. */
+            if (dt > 0.0) {
+                double ab = 1.0 - exp(-dt / DRIFT_BUF_TAU_S);
+                st->buf_smooth += ab * (buffered - st->buf_smooth);
+            }
+
+            /* Robust feed-forward sender/receiver clock ratio.  The first
+             * valid estimate is applied immediately (bounded by the ratio
+             * slew limiter) so startup does not waste half a second at
+             * ratio=1 while a large relative drift fills/drains the buffer. */
             if (st->tx_rate.valid && st->rx_rate.valid) {
-                feed = st->rx_rate.rate / st->tx_rate.rate;
-                if (fabs(feed - 1.0) < 50e-6) feed = 1.0;
+                double feed_raw = st->rx_rate.rate / st->tx_rate.rate;
+                if (fabs(feed_raw - 1.0) < DRIFT_FEED_SNAP) feed_raw = 1.0;
+                if (feed_raw >= 1.0 - max_dev && feed_raw <= 1.0 + max_dev) {
+                    int confident =
+                        st->tx_rate.slope_unc_ppm < DRIFT_FEED_MAX_UNC_PPM &&
+                        st->rx_rate.slope_unc_ppm < DRIFT_FEED_MAX_UNC_PPM;
+                    if (!st->drift_feed_ready) {
+                        if (confident) {
+                            st->feed_smooth      = feed_raw;
+                            st->drift_feed_ready = 1;
+                        } else if (dt > 0.0) {
+                            /* Noisy lossy-link arrivals: never make an
+                             * unvalidated first jump; ease in slowly. */
+                            double af = 1.0 - exp(-dt / DRIFT_FEED_SLOW_TAU_S);
+                            st->feed_smooth += af * (feed_raw - st->feed_smooth);
+                        }
+                    } else if (dt > 0.0) {
+                        double tau = confident ? DRIFT_FEED_TAU_S
+                                               : DRIFT_FEED_SLOW_TAU_S;
+                        double af = 1.0 - exp(-dt / tau);
+                        st->feed_smooth += af * (feed_raw - st->feed_smooth);
+                    }
+                }
             }
 
-            /* Deadband buffer trim: do not react to the normal one-packet
-             * sawtooth / initial priming level.  Only correct if the average
-             * buffered audio starts approaching empty or growing excessively. */
-            double low  = target * 0.70;
-            double high = target + (double)st->buffer_size;
-            double trim = 0.0;
-            if (st->buf_smooth < low) {
-                trim = ((low - st->buf_smooth) / (double)st->buffer_size) * 0.001;
-            } else if (st->buf_smooth > high) {
-                trim = -((st->buf_smooth - high) / (double)st->buffer_size) * 0.001;
-            }
+            /* Safety trim around the feed-forward ratio.
+             *
+             * Positive error means fill is below target -> raise the SRC
+             * ratio (consume fewer input frames per output frame).  The
+             * trim is inactive inside a deadband of most of one sender block
+             * so it never chases the natural one-block fractional-SRC versus
+             * packet-arrival sawtooth.  Outside the deadband a well-damped
+             * proportional backstop (time-constant based, independent of
+             * sample rate and buffer size) prevents underflow/overflow if
+             * the feed-forward estimate lags a ramp or drifts.  A pure
+             * feed-forward-dominant loop also keeps the applied ratio
+             * rock-steady (no slow pitch modulation/windup). */
+            double raw_err = target - st->buf_smooth;
+            double dead = DRIFT_BUF_DEADBAND_FRAC * (double)st->buffer_size;
+            double err = 0.0;
+            if (raw_err > dead) err = raw_err - dead;
+            else if (raw_err < -dead) err = raw_err + dead;
 
-            double wanted = feed + trim;
-            if (wanted > 1.0025) wanted = 1.0025;
-            if (wanted < 0.9975) wanted = 0.9975;
+            double kp = 1.0 / (sample_rate * DRIFT_P_TAU_S);
+            double pterm = kp * err;
 
-            if (!(wanted == 1.0 && st->src_ratio == 1.0)) {
-                const double alpha = 0.05;
-                st->src_ratio = st->src_ratio * (1.0 - alpha) + wanted * alpha;
-                if (fabs(st->src_ratio - 1.0) < 1e-12) st->src_ratio = 1.0;
-                if (st->src_ratio > 1.0025) st->src_ratio = 1.0025;
-                if (st->src_ratio < 0.9975) st->src_ratio = 0.9975;
+            double wanted = st->feed_smooth + pterm;
+            if (wanted > 1.0 + max_dev) wanted = 1.0 + max_dev;
+            if (wanted < 1.0 - max_dev) wanted = 1.0 - max_dev;
+
+            /* Smooth, slew-limited ratio update.  This removes estimator
+             * ripple from the audible sample-rate ratio while still adapting
+             * quickly enough to track real drift and ramps. */
+            double ratio = st->src_ratio;
+            if (!(wanted == 1.0 && ratio == 1.0)) {
+                double ar = (dt > 0.0) ? (1.0 - exp(-dt / DRIFT_RATIO_TAU_S)) : 1.0;
+                double next = ratio + ar * (wanted - ratio);
+                double max_step = DRIFT_RATIO_SLEW_PER_S * dt;
+                if (next > ratio + max_step) next = ratio + max_step;
+                if (next < ratio - max_step) next = ratio - max_step;
+                if (next > 1.0 + max_dev) next = 1.0 + max_dev;
+                if (next < 1.0 - max_dev) next = 1.0 - max_dev;
+                if (fabs(next - 1.0) < 1e-9) next = 1.0;
+                st->src_ratio = next;
             }
             drift_src_set_ratio(&st->src, st->src_ratio);
         }
@@ -1087,15 +1394,23 @@ static int run_receiver(Config *cfg) {
     rate_reset(&st.rx_rate);
 
     if (st.drift_comp_enabled) {
-        drift_src_init(&st.src, st.channels);
+        /* The SRC input staging buffer and internal FIFO must hold a full
+         * receiver block even at the most extreme supported ratio.  A fixed
+         * 1024-frame staging buffer starved 2048-frame blocks every callback. */
+        double max_step = 1.0 / (1.0 - DRIFT_MAX_RATIO_DEV);
+        size_t max_input = (size_t)ceil((double)st.buffer_size * max_step) +
+                           (size_t)DRIFT_SRC_TAPS + 64u;
+        st.src_buf_frames = max_input < 1024u ? 1024u : max_input;
+        drift_src_init_capacity(&st.src, st.channels, max_input + 256u);
         st.src_ratio          = 1.0;
         st.buf_smooth         = (double)st.jitter_target_frames + (double)st.buffer_size;
-        st.src_buf_frames = 1024;
-        if (st.src_target_frames + 256 > st.src_buf_frames)
-            st.src_buf_frames = st.src_target_frames + 256;
+        st.feed_smooth        = 1.0;
+        st.drift_ctrl_init    = 0;
+        st.drift_feed_ready   = 0;
         st.src_buf = (int32_t *)calloc(st.src_buf_frames * (size_t)st.channels, sizeof(int32_t));
-        if (!st.src_buf) {
+        if (!st.src_buf || !st.src.buf) {
             fprintf(stderr, "Failed to allocate drift SRC buffer\n");
+            free(st.src_buf);
             free(st.unpack_scratch);
             free(st.pending_payload);
             st.audio->vtable->destroy(st.audio);
