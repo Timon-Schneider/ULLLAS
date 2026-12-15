@@ -363,6 +363,13 @@ static void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal
 #define DRIFT_RATIO_SLEW_PER_S      0.01
 #define DRIFT_FEED_SNAP             50e-6
 #define DRIFT_BUF_DEADBAND_FRAC     0.80
+/* Slow leaky DC-centering loop.  It removes a persistent buffer-centre offset
+ * inside the packet-sawtooth deadband without chasing the sawtooth itself.
+ * Gain scales inversely with sample_rate * buffer_size so the time constant is
+ * independent of sample rate and larger buffers move more gently. */
+#define DRIFT_CENTER_KI             1.25
+#define DRIFT_CENTER_LEAK_S         5.00
+#define DRIFT_CENTER_MAX            0.001   /* +/-1000 ppm */
 
 /*
  * v2 architecture:
@@ -541,6 +548,7 @@ typedef struct {
     uint64_t        audio_frames;
     double          buf_smooth;
     double          feed_smooth;
+    double          drift_center_i;
     int             drift_ctrl_init;
     int             drift_feed_ready;
     int32_t        *src_buf;
@@ -654,6 +662,7 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
             st->src_ratio         = 1.0;
             st->buf_smooth        = (double)st->jitter_target_frames + (double)nframes;
             st->feed_smooth       = 1.0;
+            st->drift_center_i    = 0.0;
             st->drift_ctrl_init   = 0;
             st->drift_feed_ready  = 0;
             st->src_reset_pending = 0;
@@ -678,6 +687,7 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
             if (!st->drift_ctrl_init) {
                 st->buf_smooth       = buffered;
                 st->feed_smooth      = 1.0;
+                st->drift_center_i   = 0.0;
                 st->drift_feed_ready = 0;
                 st->drift_ctrl_init  = 1;
             }
@@ -723,14 +733,13 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
              *
              * Positive error means fill is below target -> raise the SRC
              * ratio (consume fewer input frames per output frame).  The
-             * trim is inactive inside a deadband of most of one sender block
-             * so it never chases the natural one-block fractional-SRC versus
-             * packet-arrival sawtooth.  Outside the deadband a well-damped
-             * proportional backstop (time-constant based, independent of
-             * sample rate and buffer size) prevents underflow/overflow if
-             * the feed-forward estimate lags a ramp or drifts.  A pure
-             * feed-forward-dominant loop also keeps the applied ratio
-             * rock-steady (no slow pitch modulation/windup). */
+             * proportional trim is inactive inside a deadband of most of one
+             * sender block so it never chases the natural one-block
+             * fractional-SRC versus packet-arrival sawtooth.  Outside the
+             * deadband it prevents underflow/overflow if the feed-forward
+             * estimate lags a ramp or drifts.  The slow leaky integral below
+             * removes any persistent DC centre offset that would otherwise
+             * stay frozen inside the deadband. */
             double raw_err = target - st->buf_smooth;
             double dead = DRIFT_BUF_DEADBAND_FRAC * (double)st->buffer_size;
             double err = 0.0;
@@ -740,9 +749,26 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
             double kp = 1.0 / (sample_rate * DRIFT_P_TAU_S);
             double pterm = kp * err;
 
-            double wanted = st->feed_smooth + pterm;
+            /* Slow leaky integral removes a DC centre offset left inside the
+             * deadband while the proportional trim handles safety excursions.
+             * The leak makes the correction a bounded transient pulse that
+             * returns to the pure feed-forward ratio after recentering. */
+            double block_frames = (st->buffer_size > 0) ? (double)st->buffer_size : 1.0;
+            double ki = DRIFT_CENTER_KI / (sample_rate * block_frames);
+            double inew = st->drift_center_i +
+                          (ki * raw_err - st->drift_center_i / DRIFT_CENTER_LEAK_S) * dt;
+            if (inew > DRIFT_CENTER_MAX) inew = DRIFT_CENTER_MAX;
+            if (inew < -DRIFT_CENTER_MAX) inew = -DRIFT_CENTER_MAX;
+
+            double wanted = st->feed_smooth + pterm + inew;
             if (wanted > 1.0 + max_dev) wanted = 1.0 + max_dev;
             if (wanted < 1.0 - max_dev) wanted = 1.0 - max_dev;
+
+            /* Conditional integration (anti-windup). */
+            if (!((wanted >= 1.0 + max_dev && raw_err > 0.0) ||
+                  (wanted <= 1.0 - max_dev && raw_err < 0.0))) {
+                st->drift_center_i = inew;
+            }
 
             /* Smooth, slew-limited ratio update.  This removes estimator
              * ripple from the audible sample-rate ratio while still adapting
