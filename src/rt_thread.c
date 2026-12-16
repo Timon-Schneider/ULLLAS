@@ -28,11 +28,13 @@ void rt_log_warn_once(const char *msg) {
 
 int rt_raise_thread_priority(void) {
 #ifdef _WIN32
-    /* TIME_CRITICAL is the highest non-realtime; doesn't require admin.
-     * REALTIME_PRIORITY_CLASS requires SE_INC_BASE_PRIORITY_NAME and
-     * can lock up the system if abused, so we don't go that far. */
-    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) {
-        rt_log_warn_once("rt: SetThreadPriority(TIME_CRITICAL) failed (continuing at default)");
+    /* This raises the receiver's network loop thread, not the ASIO callback
+     * thread.  Keep it above normal but below TIME_CRITICAL/HIGHEST: software
+     * ASIO drivers (e.g. Voicemeeter/ASIO4ALL) run client callbacks from a
+     * user-mode engine thread, and a TIME_CRITICAL socket loop can preempt
+     * that shared engine often enough to cause bursty callbacks. */
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        rt_log_warn_once("rt: SetThreadPriority(ABOVE_NORMAL) failed (continuing at default)");
         return -1;
     }
     return 0;

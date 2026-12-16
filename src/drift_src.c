@@ -196,8 +196,12 @@ size_t drift_src_process(DriftSrc *s,
     /* Count output samples whose current (floor) source frame exists.  Near
      * the end of the available block the loop below extrapolates any missing
      * future taps, so a single jitter-buffer packet is still sufficient at
-     * packet-arrival boundaries. */
+     * packet-arrival boundaries.  When a full output block is buffered, also
+     * allow the final fractional output position to reference the next
+     * (virtual) source frame: at ratio < 1 the last output can land just past
+     * the retained block even though the cushion itself is intact. */
     double limit = (double)s->avail - s->read_frac;
+    if (s->avail >= out_frames) limit = (double)s->avail + 1.0 - s->read_frac;
     double max_out_d = 0.0;
     if (limit > 0.0) {
         double cnt = floor(limit / step - 1e-12);
@@ -275,8 +279,8 @@ size_t drift_src_process(DriftSrc *s,
                 delta[order] = v[0];
                 for (int j = 0; j < K - 1 - order; j++) v[j] = v[j] - v[j + 1];
             }
-            double pred[DRIFT_SRC_TAPS / 2 + 2];
-            for (int d = 1; d <= leftmost + 1; d++) {
+            double pred[DRIFT_SRC_TAPS / 2 + 3];
+            for (int d = 1; d <= leftmost + 2; d++) {
                 double val = 0.0;
                 double binom = 1.0; /* C(d+j-1, j) */
                 for (int j = 0; j < K; j++) {
@@ -295,8 +299,8 @@ size_t drift_src_process(DriftSrc *s,
                     sv = (double)s->buf[rb_pos * stride + (size_t)c];
                 } else if ((size_t)si >= s->avail) {
                     int d = si - ((int)s->avail - 1);
-                    if (d <= leftmost + 1) sv = pred[d];
-                    else sv = pred[leftmost + 1];
+                    if (d <= leftmost + 2) sv = pred[d];
+                    else sv = pred[leftmost + 2];
                 } else {
                     size_t rb_pos = (s->read_idx + (size_t)si) & s->mask;
                     sv = (double)s->buf[rb_pos * stride + (size_t)c];

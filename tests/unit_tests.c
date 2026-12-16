@@ -815,6 +815,29 @@ static void test_drift_src_fidelity(void) {
         CHECK(energy_ts > 0);
         CHECK(peak_ts < 1500000000);
         drift_src_destroy(&ts);
+
+        /* With a full block retained and a non-integer read phase, ratio < 1
+         * can put the final output position just past the end of the retained
+         * block.  That is still a full block from an intact one-packet
+         * cushion, not starvation: extrapolate the final virtual frame. */
+        drift_src_init(&ts, 1);
+        drift_src_set_ratio(&ts, tight_ratios[ri]);
+        ts.read_frac = 0.9;
+        drift_src_push(&ts, in, 256);
+        produced = 0;
+        consumed = drift_src_process(&ts, outp, 256, &produced);
+        CHECK(produced == 256);
+        CHECK(consumed > 0 && consumed <= 256);
+        energy_ts = 0;
+        peak_ts = 0;
+        for (int i = 0; i < 256; i++) {
+            energy_ts += llabs((long long)outbuf[i]);
+            int32_t a = outbuf[i] >= 0 ? outbuf[i] : -outbuf[i];
+            if (a > peak_ts) peak_ts = a;
+        }
+        CHECK(energy_ts > 0);
+        CHECK(peak_ts < 1500000000);
+        drift_src_destroy(&ts);
     }
 
     /* Large receiver blocks (e.g. 2048 frames) need an explicitly sized
