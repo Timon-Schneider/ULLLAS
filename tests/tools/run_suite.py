@@ -63,6 +63,8 @@ class Scenario:
     rx_clock_ppm: float = 0.0
     tx_clock_ramp_ppm_per_s: float = 0.0
     rx_clock_ramp_ppm_per_s: float = 0.0
+    rx_timestamp_jitter_ms: float = 0.0
+    rx_timestamp_jitter_prob: float = 0.0
     marker_every_ms: float = 0.0
     probe: str = "tones"
     input_dtype: str = "float32"
@@ -85,7 +87,8 @@ def needs_telemetry(sc: Scenario) -> bool:
                              "buffer", "diagnose", "degradation")):
         return True
     return any(k in sc.thresholds for k in
-               ("max_median_fill_frames", "max_abs_buffer_drift_ppm"))
+               ("max_median_fill_frames", "max_abs_buffer_drift_ppm",
+                "max_empty_after_settle", "max_underruns_after_settle"))
 
 
 def clean_quality_scenarios(buffer_size: int, jitter_packets: int) -> list[Scenario]:
@@ -169,6 +172,19 @@ def full_scenarios() -> list[Scenario]:
         Scenario("drift_comp_tx_minus_1500ppm_jitter1", "clean", duration=10,
                  buffer=256, jitter=1, drift_comp=True, tx_clock_ppm=-1500,
                  expect="drift"),
+        # Noisy receiver callback timestamps (e.g. Windows/JACK thread
+        # preemption): untrusted rate fits must not drive the SRC ratio into
+        # a buffer-starving limit cycle.
+        Scenario("drift_comp_sched_jitter_rx_jitter1", "clean", duration=10,
+                 buffer=256, jitter=1, drift_comp=True,
+                 rx_timestamp_jitter_ms=20.0,
+                 rx_timestamp_jitter_prob=0.25, expect="drift"),
+        # A real outage drains the one-packet cushion.  Recovery must re-prime
+        # the full configured target instead of limping through 300+ subsequent
+        # underruns while trimming slowly back up.
+        Scenario("drift_comp_jitter1_blackout_recovery", "blackout", duration=8,
+                 buffer=256, jitter=1, drift_comp=True, expect="stress",
+                 thresholds={"max_underruns_after_settle": 2}),
         Scenario("drift_measure_tx_plus_500ppm", "clean", duration=10,
                  probe="noise_bw", tx_clock_ppm=500, expect="drift_measure"),
         Scenario("drift_no_comp_tx_minus_1500ppm", "clean", duration=10,
@@ -535,6 +551,9 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     env_rx["ULLLAS_TEST_RX_CLOCK_PPM"] = f"{sc.rx_clock_ppm:.3f}"
     if sc.rx_clock_ramp_ppm_per_s:
         env_rx["ULLLAS_TEST_RX_CLOCK_RAMP_PPM_PER_S"] = f"{sc.rx_clock_ramp_ppm_per_s:.3f}"
+    if sc.rx_timestamp_jitter_ms > 0.0:
+        env_rx["ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS"] = f"{sc.rx_timestamp_jitter_ms:.3f}"
+        env_rx["ULLLAS_TEST_RX_TIMESTAMP_JITTER_PROB"] = f"{sc.rx_timestamp_jitter_prob:.4f}"
     env_rx["ULLLAS_TEST_READY"] = str(case_dir / "receiver.ready")
     env_tx = dict(os.environ, **common)
     env_tx["ULLLAS_TEST_DURATION"] = f"{sc.duration + 2.5:.3f}"
@@ -1158,7 +1177,8 @@ def _coverage_floor(sc: Scenario, m: dict[str, Any]) -> float:
 def _telemetry_checks(sc: Scenario, m: dict[str, Any], reasons: list[str],
                       require_target: bool) -> None:
     wants_fill = any(k in sc.thresholds for k in
-                     ("max_median_fill_frames", "max_abs_buffer_drift_ppm"))
+                     ("max_median_fill_frames", "max_abs_buffer_drift_ppm",
+                      "max_empty_after_settle", "max_underruns_after_settle"))
     if not require_target and not wants_fill:
         return
     tm = m.get("buffer_telemetry") or {}

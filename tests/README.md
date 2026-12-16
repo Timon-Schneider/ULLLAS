@@ -90,6 +90,8 @@ Notable full-matrix groups:
 - `drift_measure_tx_plus_500ppm`: validates the buffer-slope drift estimator against a known clock error.
 - `drift_comp_tx/rx_*`, `drift_comp_*_1500ppm`, `drift_comp_pitch_*`: independent sender/receiver clock errors in both directions; quality/pitch/buffer failures are real test failures.
 - `drift_comp_rx_plus_1500ppm_jitter1` / `drift_comp_tx_minus_1500ppm_jitter1`: one-packet jitter cushion with an independent clock in both directions; a full 256-frame output block must still be produced from the retained cushion when a packet-arrival boundary lands late, without increasing buffer target or latency.
+- `drift_comp_sched_jitter_rx_jitter1`: deterministic receiver callback timestamp jitter on a one-packet drift-comp stream; untrusted clock-rate fits must be ignored instead of driving the SRC ratio into a buffer-starving limit cycle.
+- `drift_comp_jitter1_blackout_recovery`: after an outage drains the one-packet cushion, drift-comp must re-prime the full jitter target instead of accumulating hundreds of follow-on underruns during a slow trim recovery.
 - `drift_no_comp_tx_minus_1500ppm`: a sensitivity control; the suite requires the uncompensated stream to actually degrade.
 - `buffer_soak_0ppm`: 0 ppm drift-comp buffer gate.
 - `buffer_soak_tx_plus_100`, `buffer_soak_tx_minus_1500ppm`, `buffer_soak_jitter4`: buffer-stability and fidelity gates.

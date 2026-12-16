@@ -25,6 +25,7 @@
  *   ULLLAS_TEST_MARKER_EVENTS    sender click wall-clock event log
  *   ULLLAS_TEST_JITTER_MS    extra callback delay added with probability ...
  *   ULLLAS_TEST_JITTER_PROB  ... this probability per callback (0..1)
+ *   ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS/PROB  deterministic timestamp jitter
  *   ULLLAS_TEST_SEED         deterministic jitter seed
  *   ULLLAS_TEST_VERBOSE      print one JSON summary line at finish
  */
@@ -148,6 +149,32 @@ static volatile int g_test_done = 0;
 
 int test_backend_should_stop(void) {
     return g_test_done;
+}
+
+/* Deterministic injected timestamp jitter for the receiver clock-rate
+ * estimator.  This models uneven OS scheduling of audio callbacks without
+ * changing the simulated audio-block cadence itself. */
+static int          g_ts_jitter_ready = 0;
+static double       g_ts_jitter_ms = 0.0;
+static double       g_ts_jitter_prob = 0.0;
+static unsigned int g_ts_jitter_rng = 0x13579BDFu;
+
+double test_backend_rx_timestamp(double now) {
+    if (!g_ts_jitter_ready) {
+        g_ts_jitter_ready = 1;
+        const char *ms = getenv("ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS");
+        const char *pr = getenv("ULLLAS_TEST_RX_TIMESTAMP_JITTER_PROB");
+        g_ts_jitter_ms   = ms && *ms ? atof(ms) : 0.0;
+        g_ts_jitter_prob = pr && *pr ? atof(pr) : 0.0;
+        if (g_ts_jitter_prob < 0.0) g_ts_jitter_prob = 0.0;
+        if (g_ts_jitter_prob > 1.0) g_ts_jitter_prob = 1.0;
+        if (g_ts_jitter_ms < 0.0) g_ts_jitter_ms = 0.0;
+    }
+    if (g_ts_jitter_prob <= 0.0 || g_ts_jitter_ms <= 0.0) return now;
+    g_ts_jitter_rng = g_ts_jitter_rng * 1664525u + 1013904223u;
+    double r = (double)(g_ts_jitter_rng & 0xFFFFFFu) / (double)0x1000000u;
+    if (r < g_ts_jitter_prob) return now + g_ts_jitter_ms / 1000.0;
+    return now;
 }
 
 /* ---------------------------------------------------------------------- */
