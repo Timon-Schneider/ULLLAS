@@ -98,7 +98,9 @@ Notable full-matrix groups:
 - `buffer_soak_jitter`: diagnostic load; reports empty/underrun events without failing.
 - `latency_clean_markers` / `latency_wifi_markers`: marker latency distribution with 20/40 ms gates.
 - `wifi_plc`, `wifi_no_plc`, `wifi_fec4`, `wifi_fec8`, `lossy_nofec`: feature and control pairs; FEC must show recoveries and PLC must beat the no-PLC control on silence.
-- `reorder_no_features`: the non-FEC reorder path.
+- `reorder_no_features`: the non-FEC reorder path. It is a control/limitation
+  gate: gaps are concealed immediately and late packets are dropped so no
+  reorder-hold latency is added to the live path.
 - `sender_restart_early`: restart below the receiver's sequence heuristic threshold.
 - `multi_clean_3`, `multi_mixed_loss_3`, `multi_recovery_3`, `multi_sender_restart_3`: one sender feeding three independent receivers, with per-receiver quality and marker-latency gates.
 - `proxy_crash`, `receiver_restart`: recovery must remain active through the end of the capture, not just produce one early segment; proxy restart must produce second-proxy stats and a second segment.
@@ -344,7 +346,8 @@ product failures are recorded in the local, gitignored `FINDINGS.md` and also
 fail the run.
 
 Documented limitations (marked `stress`/`control`, not fidelity passes):
-packet reordering without FEC can drop late packets, and `--drift-comp`
+packet reordering without FEC drops late packets immediately (no reorder-hold
+latency; `reorder_no_features` is a control gate), and `--drift-comp`
 combined with FEC plus heavy bursts is fragile.  Real ASIO/CoreAudio/JACK
 devices still need a hardware smoke test.
 
