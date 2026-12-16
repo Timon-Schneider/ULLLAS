@@ -160,6 +160,15 @@ def full_scenarios() -> list[Scenario]:
         Scenario("drift_comp_pitch_tx_minus_1500ppm", "clean", duration=10,
                  tx_clock_ppm=-1500, drift_comp=True, expect="drift_pitch",
                  known_issue="drift-comp pitch bend under real drift"),
+        # One-packet jitter buffer at a non-unity clock ratio: the retained
+        # cushion is exactly one input block, and packet-arrival phase crossings
+        # must not require extra SRC lookahead frames.
+        Scenario("drift_comp_rx_plus_1500ppm_jitter1", "clean", duration=10,
+                 buffer=256, jitter=1, drift_comp=True, rx_clock_ppm=1500,
+                 expect="drift"),
+        Scenario("drift_comp_tx_minus_1500ppm_jitter1", "clean", duration=10,
+                 buffer=256, jitter=1, drift_comp=True, tx_clock_ppm=-1500,
+                 expect="drift"),
         Scenario("drift_measure_tx_plus_500ppm", "clean", duration=10,
                  probe="noise_bw", tx_clock_ppm=500, expect="drift_measure"),
         Scenario("drift_no_comp_tx_minus_1500ppm", "clean", duration=10,

@@ -131,10 +131,13 @@ size_t drift_src_avail(const DriftSrc *s)
 
 size_t drift_src_input_needed(const DriftSrc *s, size_t out_frames)
 {
-    if (!s) return 0;
+    if (!s || out_frames == 0) return 0;
     double step = (s->ratio > 0.0) ? (1.0 / s->ratio) : 1.0;
-    double need = (double)DRIFT_SRC_TAPS + s->read_frac + (double)out_frames * step + 1.0;
-    size_t n    = (size_t)ceil(need);
+    /* The symmetric 16-tap kernel looks ahead TAPS/2 frames beyond the
+     * integer source position of the last output sample.  Reserving all 16
+     * taps as future lookahead wasted most of a one-packet jitter cushion. */
+    double last = s->read_frac + (double)(out_frames - 1u) * step;
+    size_t n = (size_t)floor(last) + (size_t)(DRIFT_SRC_TAPS / 2) + 1u;
     return n;
 }
 
@@ -190,17 +193,20 @@ size_t drift_src_process(DriftSrc *s,
         return process_passthrough(s, planar_out, out_frames, produced);
     }
 
-    if (s->avail < (size_t)DRIFT_SRC_TAPS) {
-        for (int c = 0; c < ch; c++)
-            memset(planar_out[c], 0, out_frames * sizeof(int32_t));
-        return 0;
+    /* Count output samples whose current (floor) source frame exists.  Near
+     * the end of the available block the loop below extrapolates any missing
+     * future taps, so a single jitter-buffer packet is still sufficient at
+     * packet-arrival boundaries. */
+    double limit = (double)s->avail - s->read_frac;
+    double max_out_d = 0.0;
+    if (limit > 0.0) {
+        double cnt = floor(limit / step - 1e-12);
+        if (cnt < 0.0) cnt = 0.0;
+        max_out_d = cnt + 1.0;
     }
-
-    size_t allowed   = s->avail - (size_t)DRIFT_SRC_TAPS;
-    double max_out_d = ((double)allowed - s->read_frac) / step;
-    if (max_out_d < 0.0) max_out_d = 0.0;
-    size_t max_out   = (size_t)max_out_d;
-    if (max_out > out_frames) max_out = out_frames;
+    size_t max_out = (max_out_d >= (double)out_frames)
+                         ? out_frames
+                         : (size_t)max_out_d;
 
     if (max_out < out_frames) {
         for (int c = 0; c < ch; c++) {
@@ -228,22 +234,76 @@ size_t drift_src_process(DriftSrc *s,
         if (f > 1.0) f = 1.0;
 
         int si0 = (int)ridx - leftmost;
+        int right_avail = (int)s->avail - 1 - (int)ridx;
 
+        if (right_avail >= leftmost + 1) {
+            for (int c = 0; c < ch; c++) {
+                double v = 0.0;
+                for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
+                    double w = coeff[s0][tap] * (1.0 - f) + coeff[s1][tap] * f;
+                    int    si = si0 + tap;
+                    size_t rb_pos;
+                    if (si < 0)
+                        rb_pos = (s->read_idx - (size_t)(-si)) & s->mask;
+                    else if ((size_t)si >= s->avail)
+                        rb_pos = ((s->read_idx + s->avail - 1) & s->mask);
+                    else
+                        rb_pos = ((s->read_idx + (size_t)si) & s->mask);
+                    v += w * (double)s->buf[rb_pos * stride + (size_t)c];
+                }
+                planar_out[c][k] = clamp32(v);
+            }
+            continue;
+        }
+
+        /* Near the end of a buffered block (one-packet jitter cushion at a
+         * packet-arrival boundary), extrapolate the missing lookahead taps
+         * from recent samples with a short polynomial predictor and keep the
+         * same 16-tap kernel.  This stays zero-latency and avoids a kernel
+         * discontinuity at the boundary. */
+        const int K = 6;
+        int nk = (int)s->avail < K ? (int)s->avail : K;
         for (int c = 0; c < ch; c++) {
-            double v = 0.0;
+            double delta[6];
+            double v[6];
+            for (int j = 0; j < nk; j++) {
+                size_t pos = (s->read_idx + s->avail - 1 - (size_t)j) & s->mask;
+                v[j] = (double)s->buf[pos * stride + (size_t)c];
+            }
+            for (int j = nk; j < K; j++) v[j] = v[nk - 1];
+            for (int order = 0; order < K; order++) {
+                delta[order] = v[0];
+                for (int j = 0; j < K - 1 - order; j++) v[j] = v[j] - v[j + 1];
+            }
+            double pred[DRIFT_SRC_TAPS / 2 + 2];
+            for (int d = 1; d <= leftmost + 1; d++) {
+                double val = 0.0;
+                double binom = 1.0; /* C(d+j-1, j) */
+                for (int j = 0; j < K; j++) {
+                    if (j > 0) binom *= (double)(d + j - 1) / (double)j;
+                    val += binom * delta[j];
+                }
+                pred[d] = val;
+            }
+            double acc = 0.0;
             for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
                 double w = coeff[s0][tap] * (1.0 - f) + coeff[s1][tap] * f;
                 int    si = si0 + tap;
-                size_t rb_pos;
-                if (si < 0)
-                    rb_pos = (s->read_idx - (size_t)(-si)) & s->mask;
-                else if ((size_t)si >= s->avail)
-                    rb_pos = ((s->read_idx + s->avail - 1) & s->mask);
-                else
-                    rb_pos = ((s->read_idx + (size_t)si) & s->mask);
-                v += w * (double)s->buf[rb_pos * stride + (size_t)c];
+                double sv;
+                if (si < 0) {
+                    size_t rb_pos = (s->read_idx - (size_t)(-si)) & s->mask;
+                    sv = (double)s->buf[rb_pos * stride + (size_t)c];
+                } else if ((size_t)si >= s->avail) {
+                    int d = si - ((int)s->avail - 1);
+                    if (d <= leftmost + 1) sv = pred[d];
+                    else sv = pred[leftmost + 1];
+                } else {
+                    size_t rb_pos = (s->read_idx + (size_t)si) & s->mask;
+                    sv = (double)s->buf[rb_pos * stride + (size_t)c];
+                }
+                acc += w * sv;
             }
-            planar_out[c][k] = clamp32(v);
+            planar_out[c][k] = clamp32(acc);
         }
     }
 

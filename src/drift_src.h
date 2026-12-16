@@ -50,9 +50,9 @@ size_t drift_src_input_needed(const DriftSrc *s, size_t out_frames);
 /* Produce up to `out_frames` of planar output, consuming from the
  * internal FIFO at the variable ratio. Returns the number of input
  * frames consumed. The FIFO is never read past its valid data: if it
- * holds less than a full block plus filter taps, the tail of the
- * output is zero-filled and *produced reports how many frames contain
- * real audio. */
+ * holds fewer source frames than the output positions need, the tail
+ * of the output is zero-filled and *produced reports how many frames
+ * contain real audio. */
 size_t drift_src_process(DriftSrc *s,
                          int32_t * const *planar_out, size_t out_frames,
                          size_t *produced);

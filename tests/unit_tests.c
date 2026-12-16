@@ -775,6 +775,48 @@ static void test_drift_src_fidelity(void) {
         drift_src_destroy(&rs);
     }
 
+    /* A full 256-frame output block at a legal clock ratio must only reserve
+     * the actual TAPS/2 interpolation lookahead (not all 16 taps) so a
+     * one-packet jitter cushion is not starved at packet-arrival boundaries. */
+    static const double tight_ratios[] = {1.0015, 0.9985, 1.0020, 0.9980};
+    for (size_t ri = 0; ri < sizeof(tight_ratios) / sizeof(tight_ratios[0]); ri++) {
+        DriftSrc ts;
+        drift_src_init(&ts, 1);
+        drift_src_set_ratio(&ts, tight_ratios[ri]);
+        CHECK(drift_src_input_needed(&ts, 256) <= 264);
+        drift_src_push(&ts, in, 264);
+        produced = 0;
+        consumed = drift_src_process(&ts, outp, 256, &produced);
+        CHECK(produced == 256);
+        CHECK(consumed > 0 && consumed <= 264);
+        int64_t energy_ts = 0;
+        for (int i = 0; i < 256; i++) energy_ts += llabs((long long)outbuf[i]);
+        CHECK(energy_ts > 0);
+        drift_src_destroy(&ts);
+
+        /* A one-packet retained cushion can be a couple of frames short of
+         * the full kernel's right half at a late packet boundary.  The
+         * final outputs must still be produced without dropping the block or
+         * letting the missing-tap extrapolation blow up. */
+        drift_src_init(&ts, 1);
+        drift_src_set_ratio(&ts, tight_ratios[ri]);
+        drift_src_push(&ts, in, 257);
+        produced = 0;
+        consumed = drift_src_process(&ts, outp, 256, &produced);
+        CHECK(produced == 256);
+        CHECK(consumed > 0 && consumed <= 257);
+        energy_ts = 0;
+        int32_t peak_ts = 0;
+        for (int i = 0; i < 256; i++) {
+            energy_ts += llabs((long long)outbuf[i]);
+            int32_t a = outbuf[i] >= 0 ? outbuf[i] : -outbuf[i];
+            if (a > peak_ts) peak_ts = a;
+        }
+        CHECK(energy_ts > 0);
+        CHECK(peak_ts < 1500000000);
+        drift_src_destroy(&ts);
+    }
+
     /* Large receiver blocks (e.g. 2048 frames) need an explicitly sized
      * staging FIFO and must produce a full block without starvation. */
     {

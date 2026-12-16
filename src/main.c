@@ -358,6 +358,9 @@ static void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal
 #define DRIFT_FEED_SLOW_TAU_S       1.50
 #define DRIFT_FEED_MAX_UNC_PPM      60.0
 #define DRIFT_P_TAU_S               3.00
+/* Bound the below-target safety trim so escaping a low-fill startup state
+ * does not overshoot the pitch gate; feed-forward still tracks real drift. */
+#define DRIFT_P_POS_MAX             0.0005
 #define DRIFT_RATIO_TAU_S           0.15
 #define DRIFT_MAX_RATIO_DEV         0.02
 #define DRIFT_RATIO_SLEW_PER_S      0.01
@@ -743,11 +746,16 @@ static int receiver_callback(const int32_t *const *inputs, int32_t *const *outpu
             double raw_err = target - st->buf_smooth;
             double dead = DRIFT_BUF_DEADBAND_FRAC * (double)st->buffer_size;
             double err = 0.0;
-            if (raw_err > dead) err = raw_err - dead;
+            /* Keep the old wide deadband on the high-fill side so correct
+             * runs with extra headroom are untouched, but do not ignore a
+             * fill deficit: jitter=1 needs the full retained packet to ride
+             * out a packet-arrival boundary without extra buffering. */
+            if (raw_err > 0.0) err = raw_err;
             else if (raw_err < -dead) err = raw_err + dead;
 
             double kp = 1.0 / (sample_rate * DRIFT_P_TAU_S);
             double pterm = kp * err;
+            if (pterm > DRIFT_P_POS_MAX) pterm = DRIFT_P_POS_MAX;
 
             /* Slow leaky integral removes a DC centre offset left inside the
              * deadband while the proportional trim handles safety excursions.
