@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(ulllas VERSION 2.0.14 LANGUAGES C CXX)
+project(ulllas VERSION 2.1.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -31,6 +31,7 @@ set(HEADERS
     src/fec.h
     src/ringbuffer.h
     src/rt_thread.h
+    src/ull_atomic.h
     src/udp_chunk.h
     src/asio_backend.h
     src/jack_backend.h
@@ -93,14 +94,14 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/Info.plist"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.ulllas.audio"
         MACOSX_BUNDLE_BUNDLE_NAME "ULLLAS"
-        MACOSX_BUNDLE_BUNDLE_VERSION "2.0.14"
+        MACOSX_BUNDLE_BUNDLE_VERSION "2.1.0"
     )
 endif()
 
 if(WIN32)
     target_include_directories(ulllas PRIVATE asio)
     # iphlpapi is pulled in by ws2tcpip.h indirectly on some toolchains.
-    target_link_libraries(ulllas PRIVATE ws2_32 winmm ole32)
+    target_link_libraries(ulllas PRIVATE ws2_32 winmm ole32 avrt)
 elseif(APPLE)
     find_library(COREAUDIO_LIB CoreAudio REQUIRED)
     find_library(AUDIOTOOLBOX_LIB AudioToolbox REQUIRED)
@@ -158,7 +159,7 @@ if(ULLLAS_BUILD_TESTS)
     target_compile_definitions(ulllas_test PRIVATE ULLLAS_TEST_BACKEND)
     target_link_libraries(ulllas_test PRIVATE Threads::Threads)
     if(WIN32)
-        target_link_libraries(ulllas_test PRIVATE ws2_32 winmm ole32)
+        target_link_libraries(ulllas_test PRIVATE ws2_32 winmm ole32 avrt)
         if(NOT MSVC)
             target_link_options(ulllas_test PRIVATE -static)
         endif()

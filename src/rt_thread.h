@@ -22,6 +22,10 @@ int rt_lock_memory(void);
 /* One-shot logging helpers used by the modules above. */
 void rt_log_warn_once(const char *msg);
 
+/* Monotonic seconds on the platform clock. Shared by the network receive
+ * timestamping and the receiver audio callback delay control loop. */
+double rt_monotonic_seconds(void);
+
 #ifdef __cplusplus
 }
 #endif

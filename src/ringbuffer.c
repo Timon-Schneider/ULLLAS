@@ -68,6 +68,54 @@ size_t rb_available_write_frames(const RingBuffer *rb) {
     return rb->frame_count - (size_t)(w - r);
 }
 
+uint64_t rb_write_frames_total(const RingBuffer *rb) {
+    return ATOMIC_LOAD_RELAXED(&rb->write_frames);
+}
+
+uint64_t rb_read_frames_total(const RingBuffer *rb) {
+    return ATOMIC_LOAD_RELAXED(&rb->read_frames);
+}
+
+uint64_t rb_set_read_frames(RingBuffer *rb, uint64_t target) {
+    uint64_t w = ATOMIC_LOAD_ACQ(&rb->write_frames);
+    uint64_t min_r = w > (uint64_t)rb->frame_count ? w - (uint64_t)rb->frame_count : 0;
+    if (target < min_r) target = min_r;
+    if (target > w) target = w;
+    ATOMIC_STORE_REL(&rb->read_frames, target);
+    return target;
+}
+
+int64_t rb_adjust_read_frames(RingBuffer *rb, int64_t delta) {
+    uint64_t old = ATOMIC_LOAD_RELAXED(&rb->read_frames);
+    int64_t  target = (int64_t)old + delta;
+    if (target < 0) target = 0;
+    uint64_t clamped = rb_set_read_frames(rb, (uint64_t)target);
+    return (int64_t)clamped - (int64_t)old;
+}
+
+size_t rb_peek_read(RingBuffer *rb, const int32_t **out_ptr) {
+    uint64_t w = ATOMIC_LOAD_ACQ(&rb->write_frames);
+    uint64_t r = ATOMIC_LOAD_RELAXED(&rb->read_frames);
+    size_t   avail = (size_t)(w - r);
+    if (avail == 0) {
+        *out_ptr = NULL;
+        return 0;
+    }
+    size_t idx    = (size_t)r & rb->mask;
+    size_t linear = rb->frame_count - idx;
+    if (linear > avail) linear = avail;
+    *out_ptr = rb->buffer + idx * (size_t)rb->channels;
+    return linear;
+}
+
+void rb_commit_read_frames(RingBuffer *rb, size_t frames) {
+    if (frames == 0) return;
+    uint64_t r = ATOMIC_LOAD_RELAXED(&rb->read_frames);
+    uint64_t w = ATOMIC_LOAD_ACQ(&rb->write_frames);
+    if (frames > (size_t)(w - r)) frames = (size_t)(w - r);
+    ATOMIC_STORE_REL(&rb->read_frames, r + (uint64_t)frames);
+}
+
 size_t rb_write(RingBuffer *rb, const int32_t *const *channels, size_t frames) {
     if (frames == 0) return 0;
     size_t avail = rb_available_write_frames(rb);
@@ -219,6 +267,7 @@ size_t rb_read_interleaved(RingBuffer *rb, int32_t *dst, size_t frames) {
 }
 
 void rb_reset(RingBuffer *rb) {
+    /* Consumer-side reset: discard everything currently queued. */
     uint64_t w = ATOMIC_LOAD_ACQ(&rb->write_frames);
     ATOMIC_STORE_REL(&rb->read_frames, w);
 }

@@ -10,10 +10,18 @@
 #include <string.h>
 #include <vector>
 #include <atomic>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mmsystem.h>
 
 extern AsioDrivers *asioDrivers;
 
 struct AsioContext {
+    AudioBackend *owner;
+    int           have_sample_position;
+    int64_t       last_sample_end;
     ASIOBufferInfo *bufferInfos;
     ASIOChannelInfo *channelInfos;
     long totalInputs;
@@ -40,16 +48,86 @@ struct AsioContext {
 
 static AsioContext *g_asio_ctx = NULL;
 
-static long asioMessage(long selector, long value, void *message, double *opt) {
-    (void)selector; (void)value; (void)message; (void)opt;
-    return 0;
+static int64_t asio_samples_to_i64(ASIOSamples s) {
+#if NATIVE_INT64
+    return (int64_t)s;
+#else
+    return (int64_t)(((uint64_t)s.hi << 32) | (uint64_t)s.lo);
+#endif
 }
 
-static void asio_process_buffers(long index) {
+static uint64_t asio_timestamp_to_u64(ASIOTimeStamp t) {
+#if NATIVE_INT64
+    return (uint64_t)t;
+#else
+    return (((uint64_t)t.hi << 32) | (uint64_t)t.lo);
+#endif
+}
+
+static long asioMessage(long selector, long value, void *message, double *opt) {
+    (void)message; (void)opt;
+    switch (selector) {
+    case kAsioSelectorSupported:
+        switch (value) {
+        case kAsioEngineVersion:
+        case kAsioResetRequest:
+        case kAsioResyncRequest:
+        case kAsioLatenciesChanged:
+        case kAsioSupportsTimeInfo:
+        case kAsioOverload:
+            return 1;
+        default:
+            return 0;
+        }
+    case kAsioEngineVersion:
+        return 2;
+    case kAsioSupportsTimeInfo:
+        return 1; /* enable timeInfo callbacks for timing/skip detection */
+    case kAsioResetRequest:
+    case kAsioResyncRequest:
+        if (g_asio_ctx && g_asio_ctx->owner) g_asio_ctx->owner->failed = 1;
+        return 1;
+    case kAsioLatenciesChanged:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void asio_process_buffers(long index, ASIOTime *timeInfo) {
     AsioContext *ctx = g_asio_ctx;
-    if (!ctx->running.load(std::memory_order_relaxed)) return;
+    if (!ctx || !ctx->running.load(std::memory_order_relaxed)) return;
 
     long nframes = ctx->bufferSize;
+
+    AudioTiming timing;
+    memset(&timing, 0, sizeof(timing));
+    if (timeInfo) {
+        /* ASIO 2 timeInfo provides sample position/rate and system time. */
+        if (timeInfo->timeInfo.flags & kSamplePositionValid) {
+            int64_t pos = asio_samples_to_i64(timeInfo->timeInfo.samplePosition);
+            if (ctx->have_sample_position) {
+                int64_t diff = pos - ctx->last_sample_end;
+                if (diff > 0 && diff < 100000000LL) timing.skipped_frames = (uint32_t)diff;
+            }
+            ctx->last_sample_end = pos + nframes;
+            ctx->have_sample_position = 1;
+            timing.has_timing = 1;
+        }
+        if (timeInfo->timeInfo.flags & kSystemTimeValid) {
+            uint64_t sys_ns = asio_timestamp_to_u64(timeInfo->timeInfo.systemTime);
+            /* Per ASIO SDK/Windows conventions systemTime is derived from
+             * timeGetTime() (millisecond precision), same epoch as now. */
+            DWORD now_ms = timeGetTime();
+            DWORD sys_ms = (DWORD)(sys_ns / 1000000ULL);
+            int32_t diff_ms = (int32_t)(now_ms - sys_ms);
+            if (diff_ms < 0) diff_ms = 0;
+            if (diff_ms < 1000) {
+                timing.has_dtime = 1;
+                timing.dtime_us = (uint32_t)diff_ms * 1000u;
+            }
+        }
+    }
 
     for (int i = 0; i < ctx->num_in_ch; i++) {
         ASIOBufferInfo *bi = &ctx->bufferInfos[i];
@@ -95,7 +173,7 @@ static void asio_process_buffers(long index) {
         ctx->user_callback(
             ctx->num_in_ch > 0 ? ctx->in_bufs.data() : NULL,
             ctx->num_out_ch > 0 ? ctx->out_bufs.data() : NULL,
-            (int)nframes, ctx->user_data);
+            (int)nframes, &timing, ctx->user_data);
     }
 
     for (int i = 0; i < ctx->num_out_ch; i++) {
@@ -147,12 +225,12 @@ static void asio_process_buffers(long index) {
 
 static void asioBufferSwitch(long index, ASIOBool directProcess) {
     (void)directProcess;
-    asio_process_buffers(index);
+    asio_process_buffers(index, NULL);
 }
 
 static ASIOTime *asioBufferSwitchTimeInfo(ASIOTime *timeInfo, long index, ASIOBool directProcess) {
     (void)directProcess;
-    asio_process_buffers(index);
+    asio_process_buffers(index, timeInfo);
     return timeInfo;
 }
 
@@ -162,6 +240,9 @@ static int asio_init(AudioBackend *ab, const char *device_name,
                      int buffer_size, audio_callback_t cb, void *userdata) {
     AsioContext *ctx = new AsioContext();
     if (!ctx) return -1;
+    ctx->owner           = ab;
+    ctx->have_sample_position = 0;
+    ctx->last_sample_end = 0;
     ctx->bufferInfos     = nullptr;
     ctx->channelInfos    = nullptr;
     ctx->totalInputs     = 0;

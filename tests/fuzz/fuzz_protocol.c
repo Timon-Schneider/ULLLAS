@@ -17,11 +17,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void discard_emit(uint32_t seq, uint16_t num_samples, const uint8_t *payload, int recovered, void *ud) {
+static void discard_emit(uint32_t seq, uint16_t num_samples, const uint8_t *payload, int recovered,
+                         uint64_t timestamp, int have_timestamp, void *ud) {
     (void)seq;
     (void)num_samples;
     (void)payload;
     (void)recovered;
+    (void)timestamp;
+    (void)have_timestamp;
     (void)ud;
 }
 
@@ -51,10 +54,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     int32_t *out = (int32_t *)calloc(max_frames * (size_t)channels, sizeof(int32_t));
     int32_t *conceal = (int32_t *)calloc(max_frames * (size_t)channels, sizeof(int32_t));
     int32_t *src = (int32_t *)calloc(256 * (size_t)channels, sizeof(int32_t));
-    if (!out || !conceal || !src) {
+    float *srcf = (float *)calloc(1024 * (size_t)channels, sizeof(float));
+    float *outf = (float *)calloc(128 * (size_t)channels, sizeof(float));
+    if (!out || !conceal || !src || !srcf || !outf) {
         free(out);
         free(conceal);
         free(src);
+        free(srcf);
+        free(outf);
         return 0;
     }
 
@@ -73,32 +80,36 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     size_t psize = payload_len ? (payload_len > 64 ? 64 : payload_len) : 1;
     int group = 2 + (int)(data[1] % 15);
     FecRxState rx;
-    if (fec_rx_init(&rx, group, psize) == 0) {
-        fec_rx_process(&rx, h.seq, (h.flags & PCM_FLAG_PARITY) ? 1 : 0, h.num_samples, payload, payload_len,
+    if (fec_rx_init_dynamic(&rx, group, 64) == 0) {
+        fec_rx_process(&rx, h.seq, (h.flags & PCM_FLAG_PARITY) ? 1 : 0, h.num_samples, h.timestamp, 1, payload,
+                       payload_len, discard_emit, NULL);
+        fec_rx_process(&rx, h.seq + 1u, 0, h.num_samples, h.timestamp + h.num_samples, 1, payload, payload_len,
                        discard_emit, NULL);
-        fec_rx_process(&rx, h.seq + 1u, 0, h.num_samples, payload, payload_len, discard_emit, NULL);
         fec_rx_flush(&rx, discard_emit, NULL);
         fec_rx_destroy(&rx);
     }
 
     DriftSrc src_state;
-    drift_src_init(&src_state, channels);
-    if (src_state.buf) {
-        size_t push_frames = got < 128 ? got : 128;
-        if (push_frames > 0) drift_src_push(&src_state, out, push_frames);
-        drift_src_set_ratio(&src_state, 0.99 + (double)(data[0] % 21) / 1000.0);
-        int32_t **planar = (int32_t **)calloc((size_t)channels, sizeof(int32_t *));
-        if (planar) {
-            for (int c = 0; c < channels; c++) planar[c] = src + (size_t)c * 256;
-            size_t produced = 0;
-            drift_src_process(&src_state, planar, 128, &produced);
-            free(planar);
+    if (drift_src_init_ex(&src_state, channels, 1.0, 32) == 0) {
+        drift_src_prefill(&src_state);
+        size_t push_frames = got < 512 ? got : 512;
+        for (size_t i = 0; i < push_frames * (size_t)channels; i++) {
+            srcf[i] = (float)((double)out[i] / 2147483648.0);
         }
+        drift_src_set_ratio(&src_state, 0.99 + (double)(data[0] % 21) / 1000.0);
+        const float *inp = srcf;
+        unsigned inc = (unsigned)push_frames;
+        float *op = outf;
+        unsigned oc = 128u;
+        if (push_frames > 0) drift_src_process(&src_state, &inp, &inc, &op, &oc);
+        (void)src;
         drift_src_destroy(&src_state);
     }
 
     free(out);
     free(conceal);
     free(src);
+    free(srcf);
+    free(outf);
     return 0;
 }

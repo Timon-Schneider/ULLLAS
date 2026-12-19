@@ -8,54 +8,53 @@
 extern "C" {
 #endif
 
-#define DRIFT_SRC_TAPS   16
-#define DRIFT_SRC_SUBPH  1024
-#define DRIFT_SRC_FIFO   2048  /* power-of-two internal ring buffer (frames) */
+/* C port of zita-resampler's VResampler (variable-ratio polyphase FIR).
+ * All coefficient tables and state buffers are allocated in init (outside
+ * the realtime path); process performs no allocation, locks, or syscalls. */
+
+#define DRIFT_SRC_NPHASE      120
+#define DRIFT_SRC_MIN_HL      8
+#define DRIFT_SRC_MAX_HL      96
+#define DRIFT_SRC_DEFAULT_HL  32
+#define DRIFT_SRC_INPUT_MARGIN 32
 
 typedef struct {
-    double  ratio;
     int     channels;
+    int     hl;          /* half filter length */
+    int     inmax;       /* max input frames buffered before memmove */
+    float  *ctab;        /* (NPHASE + 1) * hl polyphase coefficients */
+    float  *buff;        /* channels * (2*hl + inmax) interleaved-by-channel */
+    float  *c1;          /* hl combined left coefficients */
+    float  *c2;          /* hl combined right coefficients */
 
-    /* Internal ring buffer */
-    int32_t *buf;           /* interleaved, FIFO-capacity frames */
-    size_t   mask;          /* capacity - 1 */
-    size_t   write_idx;     /* next write position in frames */
-    size_t   avail;         /* frames available to read */
-
-    /* Fractional read accumulator */
-    double   read_frac;     /* sub-frame read position, 0..<1 */
-    size_t   read_idx;      /* integer read base in ring buffer */
+    unsigned index;
+    unsigned nread;
+    unsigned nzero;
+    double   ratio;      /* base output/input ratio */
+    double   phase;      /* current phase in [0, NPHASE) */
+    double   pstep;      /* current phase step */
+    double   qstep;      /* target phase step */
+    double   wstep;      /* ratio smoothing step */
+    int      initialized;
 } DriftSrc;
 
-void   drift_src_init(DriftSrc *s, int channels);
-/* Same as drift_src_init but guarantees room for at least `min_frames`
- * buffered input frames (larger receiver block sizes need a larger FIFO). */
-void   drift_src_init_capacity(DriftSrc *s, int channels, size_t min_frames);
-void   drift_src_destroy(DriftSrc *s);
-void   drift_src_reset(DriftSrc *s);
-void   drift_src_set_ratio(DriftSrc *s, double ratio);
+int  drift_src_init(DriftSrc *s, int channels);
+int  drift_src_init_ex(DriftSrc *s, int channels, double ratio, int hl);
+void drift_src_destroy(DriftSrc *s);
+int  drift_src_reset(DriftSrc *s);
+void drift_src_prefill(DriftSrc *s);
+void drift_src_set_ratio(DriftSrc *s, double r);
+void drift_src_set_rrfilt(DriftSrc *s, double t);
+double drift_src_inpdist(const DriftSrc *s);
+int  drift_src_inpsize(const DriftSrc *s);
 
-/* Push interleaved frames into the internal FIFO. Never called from
- * the audio callback's real-time path if the FIFO is full (caller
- * must ensure space via drift_src_avail check). */
-void   drift_src_push(DriftSrc *s, const int32_t *interleaved, size_t frames);
-
-/* Available frames in FIFO for reading. */
-size_t drift_src_avail(const DriftSrc *s);
-
-/* Total FIFO fill (including filter history) needed to produce a full
- * block of `out_frames` without starving. */
-size_t drift_src_input_needed(const DriftSrc *s, size_t out_frames);
-
-/* Produce up to `out_frames` of planar output, consuming from the
- * internal FIFO at the variable ratio. Returns the number of input
- * frames consumed. The FIFO is never read past its valid data: if it
- * holds fewer source frames than the output positions need, the tail
- * of the output is zero-filled and *produced reports how many frames
- * contain real audio. */
-size_t drift_src_process(DriftSrc *s,
-                         int32_t * const *planar_out, size_t out_frames,
-                         size_t *produced);
+/* zita-style pointer/count process API.
+ * *in_data == NULL inserts zero input frames for *in_count.
+ * *out_data == NULL consumes input/output phases without writing samples.
+ * All four values are advanced to reflect unused input/output. */
+void drift_src_process(DriftSrc *s,
+                       const float **in_data, unsigned *in_count,
+                       float **out_data, unsigned *out_count);
 
 #ifdef __cplusplus
 }

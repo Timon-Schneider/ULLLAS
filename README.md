@@ -140,13 +140,13 @@ ulllas recv --out-channels 0,1 --port 9000
 | `--unicast` | both | off | Use unicast instead of multicast |
 | `--jitter <packets>` | recv | `2` | Receiver-only: static jitter buffer size in packets (1–8). Ignored on sender |
 | `--plc` | recv | off | Packet loss concealment: hold the last frame briefly then fade to silence on loss. No added latency |
-| `--fec <N>` | both | off | XOR forward error correction: send a parity packet every `N` data packets. Receiver delays playback by one FEC group (`N+1` packets) to enable recovery. `N` in `[2..16]` |
-| `--drift-comp` | recv | off | Smoothly adjusts the sample rate via Lanczos SRC to track the sender's clock over long sessions. Feed-forward clock-rate estimate; adds only filter history (~0.24 ms) |
+| `--fec <N>` | both | off | XOR forward error correction: send a parity packet every `N` data packets. Receiver delays playback by one FEC group (`N+1` packets) to enable recovery. `N` in `[2..16]`. Sender and receiver `--fec` (and `--buffer` format) must match; mismatched streams are rejected with a diagnostic |
+| `--drift-comp` | recv | off | Smoothly adjusts the sample rate via a zita-resampler-style polyphase SRC to track the sender's clock over long sessions. Delay-lock loop with exact filter-distance (`inpdist`) accounting; no extra packet of buffering |
 | `--list-devices` | both | — | List audio devices and exit |
 | `--verbose` | both | off | Show peak levels and full stats in status line |
 | `--help` / `-h` | both | — | Print usage |
 
-> **Note (v2):** the on-the-wire protocol changed in v2 (new magic `ULLB`, larger header, exact sample-rate field, FEC fields). v1 senders cannot talk to v2 receivers or vice versa. Upgrade both ends.
+> **Note (v3):** the on-the-wire protocol changed in v3 (new magic `ULLC`, 32-byte header, sender period, per-period timing `tx_time_us`/`TIMED`, `SUSPEND`/`TERMINATE` lifecycle flags). v2 and v1 senders cannot talk to v3 receivers or vice versa. Upgrade both ends. Sender/receiver FEC configuration and buffer format are validated; mismatched FEC streams are rejected instead of being misdecoded.
 
 ---
 
@@ -167,7 +167,7 @@ ulllas recv --out-channels 0,1 --port 9000
 
 All calculations assume **48 kHz sample rate** and negligible LAN network latency (<1 ms). The sender and receiver audio buffers each add **buffer / sample_rate** seconds. On the receiver, `--jitter N` adds **N × buffer** frames of jitter buffer latency.
 
-`--drift-comp` inserts a variable-rate Lanczos sample-rate converter (SRC) in the receiver pipeline. The SRC keeps only its filter history (8 frames, ~0.17 ms); it does **not** add an extra packet of playback latency. Clock tracking uses a least-squares estimate of sender and receiver audio rates, not a large buffer. At the default `--buffer 128 --jitter 2` the total added latency is **~0.24 ms** (history + filter group delay).
+`--drift-comp` inserts a variable-rate zita-resampler-style polyphase SRC in the receiver pipeline. Its FIR input distance (`inpdist`) is included directly in the delay-lock error, so the filter lookahead is accounted for inside the configured jitter target instead of adding an extra packet or hidden group delay. Sender timing records (`tx_time_us` corrected arrival times) are tracked in a single-producer/single-consumer queue; a gated linear regression estimates the sender/receiver clock-rate ratio for feed-forward compensation, while a damped PI loop with anti-windup and a bounded ratio correction trims the low-passed ring-occupancy error. Short starvation is concealed by feeding zeros through the resampler without resetting it; a full outage re-primes the configured jitter target before resuming.
 
 ### Default config (`--buffer 128 --jitter 2`)
 
@@ -176,17 +176,9 @@ All calculations assume **48 kHz sample rate** and negligible LAN network latenc
 | Sender capture buffer | 128 | 2.67 ms |
 | Receiver jitter buffer | 2 × 128 = 256 | 5.33 ms |
 | Receiver output buffer | 128 | 2.67 ms |
-| **E2E (no drift-comp)** | **512** | **10.67 ms** |
+| **E2E** | **512** | **10.67 ms** |
 
-| Pipeline Stage | Frames | Latency |
-|---|---|---|
-| Sender capture buffer | 128 | 2.67 ms |
-| Receiver jitter buffer + SRC history | 2 × 128 + 8 = 264 | 5.50 ms |
-| SRC filter group delay | 3.5 | 0.07 ms |
-| Receiver output buffer | 128 | 2.67 ms |
-| **E2E (with drift-comp)** | **523.5** | **10.91 ms** |
-
-> **Difference:** `--drift-comp` adds **+0.24 ms**
+`--drift-comp` keeps the configured pipeline depth: the target is the configured jitter cushion plus one output block, with `inpdist` accounted for directly in the delay error and a small cushion margin only for the tight one-packet (`--jitter 1`) case. Sender-clock feed-forward handles clock drift and the PI loop trims residual ring-occupancy error. Short starvation is concealed by feeding zeros through the resampler without resetting it; only a full outage re-primes the jitter target. Measured marker latency stays within the latency gate (differences are scheduling/phase noise, not an added packet).
 
 ### `--buffer 256 --jitter 2`
 
@@ -195,26 +187,16 @@ All calculations assume **48 kHz sample rate** and negligible LAN network latenc
 | Sender capture buffer | 256 | 5.33 ms |
 | Receiver jitter buffer | 2 × 256 = 512 | 10.67 ms |
 | Receiver output buffer | 256 | 5.33 ms |
-| **E2E (no drift-comp)** | **1024** | **21.33 ms** |
-
-| Pipeline Stage | Frames | Latency |
-|---|---|---|
-| Sender capture buffer | 256 | 5.33 ms |
-| Receiver jitter buffer + SRC history | 2 × 256 + 8 = 520 | 10.83 ms |
-| SRC filter group delay | 3.5 | 0.07 ms |
-| Receiver output buffer | 256 | 5.33 ms |
-| **E2E (with drift-comp)** | **1035.5** | **21.57 ms** |
-
-> **Difference:** `--drift-comp` adds **+0.24 ms**
+| **E2E** | **1024** | **21.33 ms** |
 
 ### Additional options
 
 | Option | Latency impact |
 |---|---|
 | `--jitter N` | Adds `(N − default) × buffer` frames. Each increment of `--jitter` adds one buffer period (~2.67 ms at default 128, ~5.33 ms at 256) |
-| `--fec N` | Adds `(N + 1) × buffer` frames of FEC group delay on the receiver. E.g. `--fec 4` adds 5 × 128 = 640 frames (13.33 ms) at default buffer. With `--drift-comp`, only the 8-frame SRC history is added on top |
+| `--fec N` | Adds `(N + 1) × buffer` frames of FEC group delay on the receiver. E.g. `--fec 4` adds 5 × 128 = 640 frames (13.33 ms) at default buffer. The SRC lookahead is part of that target, not added on top |
 | `--plc` | None. PLC holds the last frame and fades on loss — no additional buffering |
-| `--drift-comp` | See above. Adds filter history (8 frames) + filter group delay (3.5 frames) = ~0.24 ms at default 128-frame buffers |
+| `--drift-comp` | None beyond the configured jitter target: resampler `inpdist` is accounted for exactly and no extra packet is inserted |
 
 ---
 

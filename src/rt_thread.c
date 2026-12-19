@@ -8,7 +8,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <avrt.h>
 #elif defined(__APPLE__)
+#include <time.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <mach/mach.h>
@@ -20,19 +22,49 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <time.h>
 #endif
 
 void rt_log_warn_once(const char *msg) {
     fprintf(stderr, "%s\n", msg);
 }
 
+double rt_monotonic_seconds(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    static int have_freq = 0;
+    if (!have_freq) {
+        QueryPerformanceFrequency(&freq);
+        have_freq = 1;
+    }
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return freq.QuadPart > 0 ? (double)c.QuadPart / (double)freq.QuadPart : 0.0;
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
 int rt_raise_thread_priority(void) {
 #ifdef _WIN32
-    /* This raises the receiver's network loop thread, not the ASIO callback
-     * thread.  Keep it above normal but below TIME_CRITICAL/HIGHEST: software
-     * ASIO drivers (e.g. Voicemeeter/ASIO4ALL) run client callbacks from a
-     * user-mode engine thread, and a TIME_CRITICAL socket loop can preempt
-     * that shared engine often enough to cause bursty callbacks. */
+    /* Register with MMCSS Pro Audio like njbridge's Pxthread.  This keeps the
+     * receiver network thread scheduled promptly without the harsher
+     * TIME_CRITICAL class that can starve software ASIO engines.  Fall back to
+     * ABOVE_NORMAL when MMCSS is unavailable. */
+    DWORD task_index = 0;
+    HANDLE avrt = AvSetMmThreadCharacteristicsA("Pro Audio", &task_index);
+    if (avrt) {
+        if (!AvSetMmThreadPriority(avrt, AVRT_PRIORITY_HIGH)) {
+            AvRevertMmThreadCharacteristics(avrt);
+            if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+                rt_log_warn_once("rt: SetThreadPriority(ABOVE_NORMAL) failed (continuing at default)");
+                return -1;
+            }
+        }
+        return 0;
+    }
     if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
         rt_log_warn_once("rt: SetThreadPriority(ABOVE_NORMAL) failed (continuing at default)");
         return -1;

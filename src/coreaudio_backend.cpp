@@ -5,6 +5,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +23,7 @@
 #define COREAUDIO_MAX_CHANNELS 64
 
 struct CoreAudioContext {
+    AudioBackend    *owner;
     AudioUnit        unit;
     audio_callback_t user_callback;
     void            *user_data;
@@ -43,7 +45,63 @@ struct CoreAudioContext {
 
     int32_t  *int32_scratch;
     int32_t **int32_ptr_scratch;
+
+    /* Hardware timing / skipped-cycle tracking (input and render separately). */
+    int      in_have_sample;
+    double   in_last_sample_end;
+    int      out_have_sample;
+    double   out_last_sample_end;
 };
+
+static double ca_host_seconds(uint64_t host_ticks) {
+    static double ticks_to_seconds = 0.0;
+    if (ticks_to_seconds <= 0.0) {
+        mach_timebase_info_data_t tb;
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom != 0) {
+            ticks_to_seconds = 1e-9 * (double)tb.numer / (double)tb.denom;
+        } else {
+            ticks_to_seconds = 1e-9;
+        }
+    }
+    return (double)host_ticks * ticks_to_seconds;
+}
+
+static void ca_zero_buffers(AudioBufferList *ioData) {
+    if (!ioData) return;
+    for (UInt32 i = 0; i < ioData->mNumberBuffers; i++) {
+        if (ioData->mBuffers[i].mData) {
+            memset(ioData->mBuffers[i].mData, 0, ioData->mBuffers[i].mDataByteSize);
+        }
+    }
+}
+
+static void ca_fill_timing(const AudioTimeStamp *stamp, UInt32 nframes,
+                           int *have_sample, double *last_sample_end, AudioTiming *timing) {
+    memset(timing, 0, sizeof(*timing));
+    if (!stamp) return;
+    if ((stamp->mFlags & kAudioTimeStampSampleTimeValid) != 0) {
+        double st = stamp->mSampleTime;
+        if (*have_sample) {
+            double diff = st - *last_sample_end;
+            if (diff > 0.0 && diff < 1e9) {
+                long long skip = (long long)(diff + 0.5);
+                if (skip > 0 && skip < 100000000LL) timing->skipped_frames = (uint32_t)skip;
+            }
+        }
+        *last_sample_end = st + (double)nframes;
+        *have_sample = 1;
+        timing->has_timing = 1;
+    }
+    if ((stamp->mFlags & kAudioTimeStampHostTimeValid) != 0) {
+        double stamp_s = ca_host_seconds(stamp->mHostTime);
+        double now_s   = ca_host_seconds(mach_absolute_time());
+        double d = now_s - stamp_s;
+        if (d < 0.0) d = 0.0;
+        if (d > 10.0) d = 10.0;
+        timing->has_dtime = 1;
+        timing->dtime_us  = (uint32_t)(d * 1e6);
+    }
+}
 
 static bool alloc_all_scratch(CoreAudioContext *ctx, int frames_max) {
     int ch = std::max(ctx->num_in_ch, ctx->num_out_ch);
@@ -77,13 +135,6 @@ static bool alloc_all_scratch(CoreAudioContext *ctx, int frames_max) {
     return true;
 }
 
-static inline UInt32 clamp_frames(CoreAudioContext *ctx, UInt32 nframes) {
-    if ((int)nframes > ctx->max_scratch_frames) {
-        return (UInt32)ctx->max_scratch_frames;
-    }
-    return nframes;
-}
-
 static OSStatus input_callback_proc(void *inRefCon,
                                      AudioUnitRenderActionFlags *ioActionFlags,
                                      const AudioTimeStamp *inTimeStamp,
@@ -94,7 +145,12 @@ static OSStatus input_callback_proc(void *inRefCon,
     (void)ioData;
     (void)inBusNumber;
 
-    inNumberFrames = clamp_frames(ctx, inNumberFrames);
+    UInt32 total_frames = inNumberFrames;
+    if ((int)total_frames > ctx->max_scratch_frames || !ctx->input_buf_list) {
+        /* Do not silently truncate: signal a fatal configuration error. */
+        if (ctx->owner) ctx->owner->failed = 1;
+        return noErr;
+    }
 
     /* Reset each input AudioBuffer's mDataByteSize because AudioUnitRender
      * adjusts it down to the bytes actually delivered and then back. */
@@ -106,8 +162,13 @@ static OSStatus input_callback_proc(void *inRefCon,
     OSStatus err = AudioUnitRender(ctx->unit, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames,
                                    ctx->input_buf_list);
     if (err != noErr) {
+        /* The render failed; do not present this callback as valid captured
+         * audio/timing to the stream. */
         return noErr;
     }
+
+    AudioTiming timing;
+    ca_fill_timing(inTimeStamp, total_frames, &ctx->in_have_sample, &ctx->in_last_sample_end, &timing);
 
     for (int ch = 0; ch < ctx->num_in_ch; ch++) {
         int      physical = ctx->in_map[ch];
@@ -122,7 +183,8 @@ static OSStatus input_callback_proc(void *inRefCon,
         }
     }
 
-    ctx->user_callback((const int32_t * const *)ctx->int32_ptr_scratch, NULL, (int)inNumberFrames, ctx->user_data);
+    ctx->user_callback((const int32_t * const *)ctx->int32_ptr_scratch, NULL, (int)inNumberFrames, &timing,
+                       ctx->user_data);
 
     return noErr;
 }
@@ -135,19 +197,24 @@ static OSStatus render_callback_proc(void *inRefCon,
                                        AudioBufferList *ioData) {
     CoreAudioContext *ctx = (CoreAudioContext *)inRefCon;
     (void)ioActionFlags;
-    (void)inTimeStamp;
     (void)inBusNumber;
 
     if (ctx->num_out_ch == 0) {
-        for (UInt32 i = 0; i < ioData->mNumberBuffers; i++) {
-            memset(ioData->mBuffers[i].mData, 0, ioData->mBuffers[i].mDataByteSize);
-        }
+        ca_zero_buffers(ioData);
         return noErr;
     }
 
-    inNumberFrames = clamp_frames(ctx, inNumberFrames);
+    UInt32 total_frames = inNumberFrames;
+    if ((int)total_frames > ctx->max_scratch_frames) {
+        ca_zero_buffers(ioData);
+        if (ctx->owner) ctx->owner->failed = 1;
+        return noErr;
+    }
 
-    ctx->user_callback(NULL, ctx->int32_ptr_scratch, (int)inNumberFrames, ctx->user_data);
+    AudioTiming timing;
+    ca_fill_timing(inTimeStamp, total_frames, &ctx->out_have_sample, &ctx->out_last_sample_end, &timing);
+
+    ctx->user_callback(NULL, ctx->int32_ptr_scratch, (int)inNumberFrames, &timing, ctx->user_data);
 
     int phys_out = ctx->num_phys_out > 0 ? ctx->num_phys_out : ctx->num_out_ch;
     bool interleaved = (ioData->mNumberBuffers == 1 && ioData->mBuffers[0].mNumberChannels > 1);
@@ -276,6 +343,11 @@ static int coreaudio_init(AudioBackend *ab, const char *device_name,
     if (!ctx) return -1;
     ab->ctx = ctx;
 
+    ctx->owner              = ab;
+    ctx->in_have_sample     = 0;
+    ctx->in_last_sample_end = 0.0;
+    ctx->out_have_sample    = 0;
+    ctx->out_last_sample_end = 0.0;
     ctx->num_in_ch          = num_in_ch;
     ctx->num_out_ch         = num_out_ch;
     ctx->num_phys_in        = num_in_ch;

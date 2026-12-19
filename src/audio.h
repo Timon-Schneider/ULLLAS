@@ -13,10 +13,19 @@ typedef struct {
     int max_out_channels;
 } AudioDeviceInfo;
 
+typedef struct {
+    int      has_timing;      /* backend supplied cycle timing */
+    int      has_dtime;       /* dtime_us is valid */
+    uint32_t dtime_us;        /* sender: microseconds since cycle start */
+    uint32_t skipped_frames;  /* frames elapsed past the nominal callback cadence */
+    int      suspended;       /* JACK freewheel / device suspend */
+} AudioTiming;
+
 typedef int (*audio_callback_t)(
     const int32_t * const *inputs,
     int32_t * const *outputs,
     int nframes,
+    const AudioTiming *timing,
     void *userdata
 );
 
@@ -48,6 +57,7 @@ struct AudioBackend {
     int buffer_size;
     unsigned int sample_rate;
     int is_active;
+    volatile int failed; /* set by a backend on fatal runtime error */
 };
 
 AudioBackend *audio_backend_create(const char *backend_name);

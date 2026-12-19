@@ -1,5 +1,6 @@
 #include "network.h"
 #include "pcm_proto.h"
+#include "rt_thread.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
 #endif
+#include <windows.h>
 #define close_socket closesocket
 #define sockerr      WSAGetLastError()
 #ifndef EWOULDBLOCK_ERR
@@ -26,6 +28,7 @@ static void init_winsock(void) {
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <poll.h>
 #define close_socket   close
 #define sockerr        errno
 #ifndef EWOULDBLOCK_ERR
@@ -55,6 +58,10 @@ int udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, con
     init_winsock();
     memset(rx, 0, sizeof(*rx));
     rx->sock = ULLLAS_INVALID_SOCKET;
+#ifndef _WIN32
+    rx->wake_pipe[0] = -1;
+    rx->wake_pipe[1] = -1;
+#endif
 
     rx->channels               = channels;
     rx->bit_depth              = bit_depth;
@@ -144,6 +151,36 @@ int udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, con
     setsockopt(rx->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 #endif
 
+#ifdef _WIN32
+    rx->wake_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    rx->sock_event = WSACreateEvent();
+    if (!rx->wake_event || rx->sock_event == WSA_INVALID_EVENT ||
+        WSAEventSelect(rx->sock, rx->sock_event, FD_READ | FD_CLOSE) == SOCKET_ERROR) {
+        fprintf(stderr, "udp_receiver_init: failed to create wait events\n");
+        if (rx->wake_event) CloseHandle(rx->wake_event);
+        if (rx->sock_event != WSA_INVALID_EVENT) WSACloseEvent(rx->sock_event);
+        rx->wake_event = NULL;
+        rx->sock_event = NULL;
+        close_socket(rx->sock);
+        rx->sock = ULLLAS_INVALID_SOCKET;
+        free(rx->packet_buf);
+        rx->packet_buf = NULL;
+        return -1;
+    }
+    rx->event_select = 1;
+#else
+    if (pipe(rx->wake_pipe) != 0) {
+        perror("pipe");
+        close_socket(rx->sock);
+        rx->sock = ULLLAS_INVALID_SOCKET;
+        free(rx->packet_buf);
+        rx->packet_buf = NULL;
+        return -1;
+    }
+    fcntl(rx->wake_pipe[0], F_SETFL, fcntl(rx->wake_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(rx->wake_pipe[1], F_SETFL, fcntl(rx->wake_pipe[1], F_GETFL, 0) | O_NONBLOCK);
+#endif
+
     rx->running = true;
     return 0;
 }
@@ -153,12 +190,77 @@ void udp_receiver_destroy(UdpReceiver *rx) {
         close_socket(rx->sock);
         rx->sock = ULLLAS_INVALID_SOCKET;
     }
+#ifdef _WIN32
+    if (rx->sock_event) {
+        WSACloseEvent(rx->sock_event);
+        rx->sock_event = NULL;
+    }
+    if (rx->wake_event) {
+        CloseHandle(rx->wake_event);
+        rx->wake_event = NULL;
+    }
+    rx->event_select = 0;
+#else
+    if (rx->wake_pipe[0] >= 0) close(rx->wake_pipe[0]);
+    if (rx->wake_pipe[1] >= 0) close(rx->wake_pipe[1]);
+    rx->wake_pipe[0] = rx->wake_pipe[1] = -1;
+#endif
     free(rx->packet_buf);
     rx->packet_buf = NULL;
     rx->running    = false;
 }
 
-int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_payload, size_t *out_payload_len) {
+void udp_receiver_wake(UdpReceiver *rx) {
+#ifdef _WIN32
+    if (rx && rx->wake_event) SetEvent(rx->wake_event);
+#else
+    if (rx && rx->wake_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t rc = write(rx->wake_pipe[1], &b, 1);
+        (void)rc;
+    }
+#endif
+}
+
+int udp_receiver_wait(UdpReceiver *rx, int timeout_ms) {
+    if (!rx || !rx->running) return -1;
+#ifdef _WIN32
+    if (!rx->event_select) return 0;
+    HANDLE events[2] = {rx->wake_event, rx->sock_event};
+    DWORD wait_ms = timeout_ms < 0 ? WSA_INFINITE : (DWORD)timeout_ms;
+    DWORD rc = WSAWaitForMultipleEvents(2, events, FALSE, wait_ms, FALSE);
+    if (rc == WSA_WAIT_TIMEOUT) return 0;
+    if (rc == WSA_WAIT_FAILED) return -1;
+    DWORD idx = rc - WSA_WAIT_EVENT_0;
+    if (idx == 0) return -1; /* shutdown wake */
+    WSANETWORKEVENTS ne;
+    memset(&ne, 0, sizeof(ne));
+    if (WSAEnumNetworkEvents(rx->sock, rx->sock_event, &ne) == SOCKET_ERROR) return -1;
+    if (ne.lNetworkEvents & (FD_READ | FD_CLOSE)) return 1;
+    return 0;
+#else
+    if (rx->wake_pipe[0] < 0) return 0;
+    struct pollfd fds[2];
+    fds[0].fd = rx->sock;
+    fds[0].events = POLLIN;
+    fds[0].revents = 0;
+    fds[1].fd = rx->wake_pipe[0];
+    fds[1].events = POLLIN;
+    fds[1].revents = 0;
+    int rc = poll(fds, 2, timeout_ms);
+    if (rc < 0) {
+        if (errno == EINTR) return 0;
+        return -1;
+    }
+    if (rc == 0) return 0;
+    if (fds[1].revents & POLLIN) return -1;
+    if (fds[0].revents & (POLLIN | POLLERR | POLLHUP)) return 1;
+    return 0;
+#endif
+}
+
+int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_payload, size_t *out_payload_len,
+                      double *out_arrival_s) {
     if (!rx->running) return -1;
 
     struct sockaddr_in from;
@@ -170,6 +272,7 @@ int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_p
 
     int recvd = (int)recvfrom(rx->sock, (char *)rx->packet_buf, (int)rx->packet_buf_size, 0,
                               (struct sockaddr *)&from, &fromlen);
+    double arrival_s = rt_monotonic_seconds();
     if (recvd < 0) {
         int e = sockerr;
 #ifdef _WIN32
@@ -213,5 +316,6 @@ int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_p
     *out_hdr         = hdr;
     *out_payload     = rx->packet_buf + PCM_HEADER_SIZE;
     *out_payload_len = (size_t)recvd - PCM_HEADER_SIZE;
+    if (out_arrival_s) *out_arrival_s = arrival_s;
     return recvd;
 }

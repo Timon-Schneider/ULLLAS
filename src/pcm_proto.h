@@ -6,7 +6,9 @@
 #include <string.h>
 
 /*
- * ULLLAS wire protocol v2 (magic "ULLB").
+ * ULLLAS wire protocol v3 (magic "ULLC").
+ *
+ * v3 adds sender period and per-period timing/lifecycle flags (see below).
  *
  * v1 (magic "ULLA") had two latent bugs that broke any non-trivial use:
  *   - the 8-byte timestamp at offset 8 overlapped info/bit_depth/num_samples
@@ -16,26 +18,32 @@
  *   - only four sample rates round-tripped (any other rate silently
  *     became 48 kHz on the wire).
  *
- * v2 fixes all of those and adds room for FEC + flags. All multi-byte
- * fields are little-endian on the wire (independent of host endianness).
+ * v2 fixed those and added room for FEC + flags. All multi-byte fields are
+ * little-endian on the wire (independent of host endianness).
  *
- * Layout (28 bytes):
- *   [0..3]   magic            = 0x424C4C55 (bytes 'U','L','L','B' in memory)
+ * Wire protocol v3 (magic "ULLC"). Layout (32 bytes):
+ *   [0..3]   magic            = 0x434C4C55 ('U','L','L','C' in memory)
  *   [4..7]   seq              uint32_t LE       (packet sequence, wraps)
  *   [8..15]  timestamp        uint64_t LE       (frame counter at sender)
  *   [16]     bit_depth        uint8_t           (16, 24, or 32)
  *   [17]     channels         uint8_t           (1..255)
  *   [18..19] num_samples      uint16_t LE       (frames in this packet)
  *   [20..23] sample_rate      uint32_t LE       (Hz)
- *   [24]     flags            uint8_t           (bit 0 = FEC parity packet)
+ *   [24]     flags            uint8_t           (bit 0 parity, bit 1 timed,
+ *                                                bit 2 suspend, bit 3 terminate)
  *   [25]     fec_group_size   uint8_t           (0 = FEC off; else N)
- *   [26..27] reserved         (zero on send, ignored on recv)
+ *   [26..27] sender_period    uint16_t LE       (sender audio period frames)
+ *   [28..31] tx_time_us       uint32_t LE       (us since sender cycle start;
+ *                                                valid only when TIMED)
  */
 
-#define PCM_PROTO_MAGIC 0x424C4C55u /* 'U','L','L','B' in memory order */
-#define PCM_HEADER_SIZE 28u
+#define PCM_PROTO_MAGIC 0x434C4C55u /* 'U','L','L','C' in memory order */
+#define PCM_HEADER_SIZE 32u
 
-#define PCM_FLAG_PARITY 0x01u
+#define PCM_FLAG_PARITY    0x01u
+#define PCM_FLAG_TIMED     0x02u
+#define PCM_FLAG_SUSPEND   0x04u
+#define PCM_FLAG_TERMINATE 0x08u
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +59,8 @@ typedef struct {
     uint32_t sample_rate;
     uint8_t  flags;
     uint8_t  fec_group_size;
+    uint16_t sender_period;
+    uint32_t tx_time_us;
 } PcmHeader;
 
 static inline void le_u16_write(uint8_t *p, uint16_t v) {
@@ -99,8 +109,8 @@ static inline void pcm_header_write(uint8_t *buf, const PcmHeader *h) {
     le_u32_write(buf + 20, h->sample_rate);
     buf[24] = h->flags;
     buf[25] = h->fec_group_size;
-    buf[26] = 0;
-    buf[27] = 0;
+    le_u16_write(buf + 26, h->sender_period);
+    le_u32_write(buf + 28, h->tx_time_us);
 }
 
 /* Returns 1 on success (magic ok), 0 on bad magic. */
@@ -118,6 +128,8 @@ static inline int pcm_header_read(const uint8_t *buf, PcmHeader *h) {
     h->sample_rate    = le_u32_read(buf + 20);
     h->flags          = buf[24];
     h->fec_group_size = buf[25];
+    h->sender_period  = le_u16_read(buf + 26);
+    h->tx_time_us     = le_u32_read(buf + 28);
     return 1;
 }
 
@@ -150,6 +162,14 @@ size_t pcm_pack_interleaved(const int32_t *interleaved, int num_channels, int nu
  * sample count, 0 if input too small or buffer overflow. */
 size_t pcm_unpack_interleaved(const uint8_t *in, size_t in_len, int num_channels, int bit_depth, int32_t *out,
                               int max_samples);
+
+/* Direct float<->wire conversion fast paths (same normalized/full-scale
+ * conventions as the int32 API; avoids an intermediate int32 pass for
+ * callers that already have float audio). */
+size_t pcm_pack_float_planar(const float *const *channels, int num_channels, int num_samples, int bit_depth,
+                             uint8_t *out, size_t out_capacity);
+size_t pcm_unpack_interleaved_float(const uint8_t *in, size_t in_len, int num_channels, int bit_depth, float *out,
+                                    int max_samples);
 
 #ifdef __cplusplus
 }

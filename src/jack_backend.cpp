@@ -18,6 +18,7 @@
  */
 struct JackContext {
     jack_client_t *client;
+    AudioBackend *owner;
     std::vector<jack_port_t *> in_ports;
     std::vector<jack_port_t *> out_ports;
     audio_callback_t user_callback;
@@ -25,6 +26,10 @@ struct JackContext {
     int num_in_ch;
     int num_out_ch;
     int buffer_size;
+    int sample_rate;
+    volatile int freewheel;
+    jack_time_t last_t1;
+    int have_last_t1;
     std::vector<int> in_map;
     std::vector<int> out_map;
     bool auto_connect;
@@ -42,11 +47,44 @@ static int jack_process_cb(jack_nframes_t nframes, void *arg) {
     int nc_in  = ctx->num_in_ch;
     int nc_out = ctx->num_out_ch;
 
-    /* Pre-allocation only covers buffer_size frames; on the rare event
-     * that the server changes its buffer size larger than what we
-     * reserved, fall back to the closest safe size. (The new pcm/rb
-     * stack tolerates short reads.) */
-    if ((int)nframes > ctx->buffer_size) nframes = (jack_nframes_t)ctx->buffer_size;
+    /* Scratch was sized for the initial buffer size.  A server buffer-size
+     * change is a fatal condition: report it instead of silently truncating
+     * audio or leaving part of the JACK output buffer unwritten. */
+    if ((int)nframes > ctx->buffer_size) {
+        if (ctx->owner) ctx->owner->failed = 1;
+        return 0;
+    }
+
+    AudioTiming timing;
+    memset(&timing, 0, sizeof(timing));
+    if (ctx->freewheel) {
+        timing.suspended = 1;
+    } else {
+        jack_nframes_t frame_time = 0;
+        jack_time_t t0 = 0, t1 = 0;
+        float period_usecs = 0.0f;
+        jack_get_cycle_times(ctx->client, &frame_time, &t0, &t1, &period_usecs);
+        (void)frame_time;
+        (void)period_usecs;
+        timing.has_timing = 1;
+        if (ctx->have_last_t1) {
+            int64_t dt = (int64_t)t0 - (int64_t)ctx->last_t1;
+            if (dt > 0) {
+                double frames = (double)dt * 1e-6 * (double)ctx->sample_rate;
+                if (frames > 0.0) {
+                    long long skip = (long long)(frames + 0.5);
+                    if (skip > 0 && skip < 100000000LL) timing.skipped_frames = (uint32_t)skip;
+                }
+            }
+        }
+        ctx->last_t1 = t1;
+        ctx->have_last_t1 = 1;
+        int64_t dt = (int64_t)jack_get_time() - (int64_t)t0;
+        if (dt < 0) dt = 0;
+        if (dt > 0xFFFFFFFFLL) dt = 0xFFFFFFFFLL;
+        timing.has_dtime = 1;
+        timing.dtime_us = (uint32_t)dt;
+    }
 
     for (int i = 0; i < nc_in; i++) {
         jack_default_audio_sample_t *src =
@@ -70,7 +108,7 @@ static int jack_process_cb(jack_nframes_t nframes, void *arg) {
 
     if (ctx->user_callback) {
         ctx->user_callback(nc_in > 0 ? (const int32_t * const *)ctx->in_ptrs : NULL,
-                           nc_out > 0 ? ctx->out_ptrs : NULL, (int)nframes, ctx->user_data);
+                           nc_out > 0 ? ctx->out_ptrs : NULL, (int)nframes, &timing, ctx->user_data);
     }
 
     for (int i = 0; i < nc_out; i++) {
@@ -92,8 +130,21 @@ static int jack_srate_cb(jack_nframes_t nframes, void *arg) {
 }
 
 static void jack_shutdown_cb(void *arg) {
-    (void)arg;
-    fprintf(stderr, "JACK: server shutdown\n");
+    JackContext *ctx = (JackContext *)arg;
+    if (ctx && ctx->owner) ctx->owner->failed = 1;
+}
+
+static int jack_buffsize_cb(jack_nframes_t nframes, void *arg) {
+    JackContext *ctx = (JackContext *)arg;
+    if (ctx && (int)nframes != ctx->buffer_size && ctx->owner) ctx->owner->failed = 1;
+    return 0;
+}
+
+static void jack_freewheel_cb(int state, void *arg) {
+    JackContext *ctx = (JackContext *)arg;
+    if (!ctx) return;
+    ctx->freewheel = state ? 1 : 0;
+    ctx->have_last_t1 = 0;
 }
 
 static int jack_init(AudioBackend *ab, const char *device_name,
@@ -115,7 +166,12 @@ static int jack_init(AudioBackend *ab, const char *device_name,
     if (!ctx) return -1;
     ab->ctx = ctx;
 
+    ctx->owner         = ab;
     ctx->client        = NULL;
+    ctx->sample_rate   = 0;
+    ctx->freewheel     = 0;
+    ctx->last_t1       = 0;
+    ctx->have_last_t1  = 0;
     ctx->num_in_ch     = num_in_ch;
     ctx->num_out_ch    = num_out_ch;
     ctx->in_map.resize(num_in_ch > 0 ? num_in_ch : 0);
@@ -169,9 +225,12 @@ static int jack_init(AudioBackend *ab, const char *device_name,
 
     ctx->buffer_size = (int)jack_get_buffer_size(ctx->client);
 
+    ctx->sample_rate = (int)jack_get_sample_rate(ctx->client);
     jack_set_process_callback(ctx->client, jack_process_cb, ctx);
     jack_set_sample_rate_callback(ctx->client, jack_srate_cb, ctx);
-    jack_on_shutdown(ctx->client, jack_shutdown_cb, NULL);
+    jack_set_buffer_size_callback(ctx->client, jack_buffsize_cb, ctx);
+    jack_set_freewheel_callback(ctx->client, jack_freewheel_cb, ctx);
+    jack_on_shutdown(ctx->client, jack_shutdown_cb, ctx);
 
     char port_name[64];
     for (int i = 0; i < num_in_ch; i++) {
@@ -205,7 +264,7 @@ static int jack_init(AudioBackend *ab, const char *device_name,
     ab->num_input_channels  = num_in_ch;
     ab->num_output_channels = num_out_ch;
     ab->buffer_size         = ctx->buffer_size;
-    ab->sample_rate         = (unsigned int)jack_get_sample_rate(ctx->client);
+    ab->sample_rate         = (unsigned int)ctx->sample_rate;
 
     /* Pre-allocate scratch buffers. Nothing in jack_process_cb may
      * allocate after this point. */

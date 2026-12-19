@@ -143,6 +143,12 @@ typedef struct {
     uint64_t next_marker_frame;
     uint64_t marker_count;
     FILE    *marker_events;
+
+    /* Optional deterministic skipped-cycle injection (sender timing test). */
+    uint64_t callback_index;
+    uint64_t skip_callback;
+    uint32_t skip_frames;
+    int      have_skip_callback;
 } TestBackend;
 
 static volatile int g_test_done = 0;
@@ -652,9 +658,19 @@ static void backend_thread(TestBackend *tb) {
         }
 
         if (tb->callback) {
+            AudioTiming timing;
+            memset(&timing, 0, sizeof(timing));
+            timing.has_timing = 1;
+            timing.has_dtime  = 1;
+            timing.dtime_us   = 0;
+            timing.skipped_frames = 0;
+            if (tb->is_sender && tb->have_skip_callback && tb->callback_index == tb->skip_callback) {
+                timing.skipped_frames = tb->skip_frames;
+            }
             tb->callback(tb->num_in > 0 ? (const int32_t *const *)tb->in_planar : NULL,
-                         tb->num_out > 0 ? tb->out_planar : NULL, nframes, tb->userdata);
+                         tb->num_out > 0 ? tb->out_planar : NULL, nframes, &timing, tb->userdata);
         }
+        tb->callback_index++;
         if (tb->num_out > 0) write_outputs(tb, nframes);
         double work = now_seconds() - work_start;
         tb->busy_total_s += work;
@@ -771,6 +787,16 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     tb->rng          = seed && *seed ? (unsigned int)strtoul(seed, NULL, 10) : 0x12345678u;
 
     if (tb->is_sender) {
+        const char *skip_cb = getenv("ULLLAS_TEST_TX_SKIP_CALLBACK");
+        const char *skip_fr = getenv("ULLLAS_TEST_TX_SKIP_FRAMES");
+        if (skip_cb && *skip_cb && skip_fr && *skip_fr) {
+            tb->skip_callback = strtoull(skip_cb, NULL, 10);
+            tb->skip_frames = (uint32_t)strtoul(skip_fr, NULL, 10);
+            tb->have_skip_callback = 1;
+        }
+    }
+
+    if (tb->is_sender) {
         const char *wav_in = getenv("ULLLAS_TEST_WAV_IN");
         if (wav_in && *wav_in) {
             if (wav_load(wav_in, num_in_ch, in_channel_map, (int)sample_rate, &tb->wav) != 0) return -1;
@@ -837,6 +863,7 @@ static int test_start(AudioBackend *ab) {
     tb->running   = 1;
     tb->finished  = 0;
     tb->callbacks = 0;
+    tb->callback_index = 0;
 #ifdef _WIN32
     tb->thread = CreateThread(NULL, 0, backend_thread_entry, tb, 0, NULL);
     if (!tb->thread) {

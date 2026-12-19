@@ -3,320 +3,234 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 16-tap Blackman-Harris windowed sinc interpolator.  The table includes
- * one extra phase (SUBPH) at exactly t=1.0 so adjacent phases can be
- * linearly interpolated; this keeps fractional-delay error far below the
- * test SNR gates while still being cheap in the audio callback. */
-static double coeff[DRIFT_SRC_SUBPH + 1][DRIFT_SRC_TAPS];
-static int    coeff_ready = 0;
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
-static double sinc_pi(double x)
-{
-    if (fabs(x) < 1e-12) return 1.0;
-    double px = 3.14159265358979323846 * x;
-    return sin(px) / px;
+static double zsinc(double x) {
+    x = fabs(x);
+    if (x < 1e-6) return 1.0;
+    x *= M_PI;
+    return sin(x) / x;
 }
 
-static double bh_window(double z)
-{
-    /* z = d / (TAPS/2), |z| <= 1.  Blackman-Harris (4-term). */
-    const double pi = 3.14159265358979323846;
-    return 0.35875 + 0.48829 * cos(pi * z) + 0.14128 * cos(2.0 * pi * z) +
-           0.01168 * cos(3.0 * pi * z);
+static double zwind(double x) {
+    x = fabs(x);
+    if (x >= 1.0) return 0.0;
+    x *= M_PI;
+    return 0.384 + 0.500 * cos(x) + 0.116 * cos(2.0 * x);
 }
 
-static void ensure_coeff(void)
-{
-    if (coeff_ready) return;
-    const int    left = DRIFT_SRC_TAPS / 2 - 1;
-    const double half = (double)(DRIFT_SRC_TAPS / 2);
-    for (int s = 0; s <= DRIFT_SRC_SUBPH; s++) {
-        double t   = (double)s / (double)DRIFT_SRC_SUBPH;
-        double sum = 0.0;
-        for (int k = 0; k < DRIFT_SRC_TAPS; k++) {
-            double offset = (double)(k - left);
-            double d      = t - offset;
-            double w      = 0.0;
-            if (fabs(d) < half) {
-                w = sinc_pi(d) * bh_window(d / half);
-            }
-            coeff[s][k] = w;
-            sum += w;
-        }
-        if (fabs(sum) > 1e-12) {
-            for (int k = 0; k < DRIFT_SRC_TAPS; k++) coeff[s][k] /= sum;
-        } else {
-            coeff[s][left] = 1.0;
-        }
-    }
-    coeff_ready = 1;
+int drift_src_init(DriftSrc *s, int channels) {
+    return drift_src_init_ex(s, channels, 1.0, DRIFT_SRC_DEFAULT_HL);
 }
 
-static size_t next_pow2(size_t n)
-{
-    size_t p = 1;
-    while (p < n) p <<= 1;
-    return p;
-}
-
-void drift_src_init_capacity(DriftSrc *s, int channels, size_t min_frames)
-{
-    ensure_coeff();
-    if (min_frames < (size_t)DRIFT_SRC_FIFO) min_frames = (size_t)DRIFT_SRC_FIFO;
-    size_t cap = next_pow2(min_frames);
+int drift_src_init_ex(DriftSrc *s, int channels, double ratio, int hl) {
+    if (!s) return -1;
     memset(s, 0, sizeof(*s));
-    s->buf       = (int32_t *)calloc(cap * (size_t)(channels > 0 ? channels : 1), sizeof(int32_t));
-    s->mask      = cap - 1;
-    s->channels  = channels;
-    s->ratio     = 1.0;
-    s->write_idx = 0;
-    s->read_idx  = 0;
-    s->read_frac = 0.0;
-    s->avail     = 0;
-}
+    if (channels < 1 || channels > 255) return -1;
+    if (hl < DRIFT_SRC_MIN_HL || hl > DRIFT_SRC_MAX_HL) return -1;
+    if (!(ratio > 0.0) || 64.0 * ratio < 1.0 || ratio > 64.0) return -1;
 
-void drift_src_init(DriftSrc *s, int channels)
-{
-    drift_src_init_capacity(s, channels, (size_t)DRIFT_SRC_FIFO);
-}
+    int mi = DRIFT_SRC_INPUT_MARGIN;
+    double frel = 1.0 - 2.6 / (double)hl;
+    int    table_hl = hl;
+    if (ratio < 1.0) {
+        frel *= ratio;
+        table_hl = (int)ceil((double)hl / ratio);
+        mi = (int)ceil((double)mi / ratio);
+    }
+    if (table_hl < DRIFT_SRC_MIN_HL) table_hl = DRIFT_SRC_MIN_HL;
+    if (table_hl > DRIFT_SRC_MAX_HL) table_hl = DRIFT_SRC_MAX_HL;
 
-void drift_src_destroy(DriftSrc *s)
-{
-    free(s->buf);
-    s->buf = NULL;
-}
+    int np = DRIFT_SRC_NPHASE;
+    size_t ctab_n = (size_t)table_hl * (size_t)(np + 1);
+    size_t buff_n = (size_t)channels * (size_t)(2 * table_hl + mi);
 
-void drift_src_reset(DriftSrc *s)
-{
-    s->write_idx = 0;
-    s->read_idx  = 0;
-    s->read_frac = 0.0;
-    s->avail     = 0;
-}
+    s->ctab = (float *)calloc(ctab_n, sizeof(float));
+    s->buff = (float *)calloc(buff_n, sizeof(float));
+    s->c1   = (float *)calloc((size_t)table_hl, sizeof(float));
+    s->c2   = (float *)calloc((size_t)table_hl, sizeof(float));
+    if (!s->ctab || !s->buff || !s->c1 || !s->c2) {
+        drift_src_destroy(s);
+        return -1;
+    }
 
-void drift_src_set_ratio(DriftSrc *s, double ratio)
-{
-    if (!(ratio > 0.0)) ratio = 1.0;
+    /* Build the same polyphase table layout as zita-resampler:
+     * for phase j, coefficient i is stored reversed at hl - i - 1. */
+    float *p = s->ctab;
+    for (int j = 0; j <= np; j++) {
+        double t = (double)j / (double)np;
+        for (int i = 0; i < table_hl; i++) {
+            p[table_hl - i - 1] = (float)(frel * zsinc(t * frel) * zwind(t / (double)table_hl));
+            t += 1.0;
+        }
+        p += table_hl;
+    }
+
+    s->channels = channels;
+    s->hl = table_hl;
+    s->inmax = mi;
     s->ratio = ratio;
+    s->pstep = (double)np / ratio;
+    s->qstep = s->pstep;
+    s->wstep = 1.0;
+    s->initialized = 1;
+    return drift_src_reset(s);
 }
 
-void drift_src_push(DriftSrc *s, const int32_t *interleaved, size_t frames)
-{
-    if (!s || !s->buf || !interleaved || frames == 0) return;
-    int      ch  = s->channels;
-    if (ch <= 0) return;
-    size_t   cap = s->mask + 1;
-    size_t   w   = s->write_idx;
-
-    /* Never overwrite unread frames. */
-    size_t space = (s->avail < cap) ? (cap - s->avail) : 0;
-    if (frames > space) frames = space;
-    if (frames == 0) return;
-
-    size_t first = cap - w;
-    if (first > frames) first = frames;
-    memcpy(s->buf + w * (size_t)ch, interleaved, first * (size_t)ch * sizeof(int32_t));
-    if (first < frames) {
-        memcpy(s->buf, interleaved + first * (size_t)ch,
-               (frames - first) * (size_t)ch * sizeof(int32_t));
-    }
-    s->write_idx = (w + frames) & s->mask;
-    s->avail    += frames;
+void drift_src_destroy(DriftSrc *s) {
+    if (!s) return;
+    free(s->ctab);
+    free(s->buff);
+    free(s->c1);
+    free(s->c2);
+    memset(s, 0, sizeof(*s));
 }
 
-size_t drift_src_avail(const DriftSrc *s)
-{
-    return s ? s->avail : 0;
+int drift_src_reset(DriftSrc *s) {
+    if (!s || !s->initialized) return -1;
+    s->index = 0;
+    s->nread = 0;
+    s->nzero = 0;
+    s->phase = 0.0;
+    s->nread = (unsigned)(2 * s->hl);
+    return 0;
 }
 
-size_t drift_src_input_needed(const DriftSrc *s, size_t out_frames)
-{
-    if (!s || out_frames == 0) return 0;
-    double step = (s->ratio > 0.0) ? (1.0 / s->ratio) : 1.0;
-    /* The symmetric 16-tap kernel looks ahead TAPS/2 frames beyond the
-     * integer source position of the last output sample.  Reserving all 16
-     * taps as future lookahead wasted most of a one-packet jitter cushion. */
-    double last = s->read_frac + (double)(out_frames - 1u) * step;
-    size_t n = (size_t)floor(last) + (size_t)(DRIFT_SRC_TAPS / 2) + 1u;
-    return n;
+void drift_src_prefill(DriftSrc *s) {
+    if (!s || !s->initialized) return;
+    s->pstep = (double)DRIFT_SRC_NPHASE / s->ratio;
+    s->qstep = s->pstep;
+    s->wstep = 1.0;
+    drift_src_reset(s);
+    const float *inp = NULL;
+    unsigned    inc = (unsigned)(drift_src_inpsize(s) / 2 - 1);
+    float      *outp = NULL;
+    unsigned    outc = 10000u;
+    drift_src_process(s, &inp, &inc, &outp, &outc);
 }
 
-static inline int32_t clamp32(double v)
-{
-    if (v >  2147483647.0) return  2147483647;
-    if (v < -2147483648.0) return -2147483647 - 1;
-    return (int32_t)v;
+void drift_src_set_ratio(DriftSrc *s, double r) {
+    if (!s || !s->initialized) return;
+    if (r > 16.0) r = 16.0;
+    if (r < 0.95) r = 0.95;
+    s->qstep = (double)DRIFT_SRC_NPHASE / (s->ratio * r);
 }
 
-static size_t process_passthrough(DriftSrc *s,
-                                  int32_t * const *planar_out, size_t out_frames,
-                                  size_t *produced)
-{
-    int    ch = s->channels;
-    size_t n  = out_frames;
-    if (n > s->avail) n = s->avail;
-    size_t cap = s->mask + 1;
-    size_t ridx = s->read_idx;
+void drift_src_set_rrfilt(DriftSrc *s, double t) {
+    if (!s || !s->initialized) return;
+    s->wstep = (t < 1.0) ? 1.0 : 1.0 - exp(-1.0 / t);
+}
 
-    for (size_t k = 0; k < n; k++) {
-        size_t ri = (ridx + k) & s->mask;
-        for (int c = 0; c < ch; c++) {
-            planar_out[c][k] = s->buf[ri * (size_t)ch + c];
+double drift_src_inpdist(const DriftSrc *s) {
+    if (!s || !s->initialized) return 0.0;
+    return (double)((int)(s->hl + 1 - (int)s->nread)) - s->phase / (double)DRIFT_SRC_NPHASE;
+}
+
+int drift_src_inpsize(const DriftSrc *s) {
+    if (!s || !s->initialized) return 0;
+    return 2 * s->hl;
+}
+
+void drift_src_process(DriftSrc *s,
+                       const float **in_data, unsigned *in_count,
+                       float **out_data, unsigned *out_count) {
+    if (!s || !s->initialized) return;
+    int      hl = s->hl;
+    int      np = DRIFT_SRC_NPHASE;
+    unsigned in = s->index;
+    int      nr = (int)s->nread;
+    int      nz = (int)s->nzero;
+    double   ph = s->phase;
+    double   dp = s->pstep;
+    int      di = 2 * hl + s->inmax;
+    int      nchan = s->channels;
+
+    const float *ip = in_data ? *in_data : NULL;
+    unsigned     ic = in_count ? *in_count : 0;
+    float       *op = out_data ? *out_data : NULL;
+    unsigned     oc = out_count ? *out_count : 0;
+
+    float *p1 = s->buff + in;
+    float *p2 = p1 + 2 * hl - nr;
+
+    while (oc) {
+        while (nr && ic) {
+            if (ip) {
+                for (int j = 0; j < nchan; j++) p2[(size_t)j * (size_t)di] = ip[j];
+                ip += nchan;
+                nz = 0;
+            } else {
+                for (int j = 0; j < nchan; j++) p2[(size_t)j * (size_t)di] = 0.0f;
+                if (nz < 2 * hl) nz++;
+            }
+            p2++;
+            nr--;
+            ic--;
         }
-    }
-    for (int c = 0; c < ch; c++) {
-        if (n < out_frames) {
-            memset(planar_out[c] + n, 0, (out_frames - n) * sizeof(int32_t));
-        }
-    }
-    (void)cap;
-    s->read_idx  = (ridx + n) & s->mask;
-    s->avail    -= n;
-    s->read_frac = 0.0;
-    if (produced) *produced = n;
-    return n;
-}
+        if (nr) break;
 
-size_t drift_src_process(DriftSrc *s,
-                         int32_t * const *planar_out, size_t out_frames,
-                         size_t *produced)
-{
-    int    ch = s->channels;
-    double step = 1.0 / s->ratio;
-
-    if (produced) *produced = 0;
-    if (ch <= 0 || !s->buf) return 0;
-
-    /* Bit-exact passthrough at unity ratio with integer phase.  This makes
-     * the 0 ppm drift-comp path transparent (bit-exact for 24/32-bit). */
-    if (s->ratio == 1.0 && s->read_frac == 0.0) {
-        return process_passthrough(s, planar_out, out_frames, produced);
-    }
-
-    /* Count output samples whose current (floor) source frame exists.  Near
-     * the end of the available block the loop below extrapolates any missing
-     * future taps, so a single jitter-buffer packet is still sufficient at
-     * packet-arrival boundaries.  When a full output block is buffered, also
-     * allow the final fractional output position to reference the next
-     * (virtual) source frame: at ratio < 1 the last output can land just past
-     * the retained block even though the cushion itself is intact. */
-    double limit = (double)s->avail - s->read_frac;
-    if (s->avail >= out_frames) limit = (double)s->avail + 1.0 - s->read_frac;
-    double max_out_d = 0.0;
-    if (limit > 0.0) {
-        double cnt = floor(limit / step - 1e-12);
-        if (cnt < 0.0) cnt = 0.0;
-        max_out_d = cnt + 1.0;
-    }
-    size_t max_out = (max_out_d >= (double)out_frames)
-                         ? out_frames
-                         : (size_t)max_out_d;
-
-    if (max_out < out_frames) {
-        for (int c = 0; c < ch; c++) {
-            memset(planar_out[c] + max_out, 0,
-                   (out_frames - max_out) * sizeof(int32_t));
-        }
-    }
-    if (produced) *produced = max_out;
-    if (max_out == 0) return 0;
-
-    size_t stride   = (size_t)ch;
-    int    leftmost = DRIFT_SRC_TAPS / 2 - 1;
-
-    for (size_t k = 0; k < max_out; k++) {
-        double pos  = s->read_frac + (double)k * step;
-        size_t ridx = (size_t)pos;
-        double t    = pos - (double)ridx;
-        double sp   = t * (double)DRIFT_SRC_SUBPH;
-        int    s0   = (int)sp;
-        if (s0 < 0) s0 = 0;
-        if (s0 >= DRIFT_SRC_SUBPH) s0 = DRIFT_SRC_SUBPH - 1;
-        int    s1   = s0 + 1;
-        double f    = sp - (double)s0;
-        if (f < 0.0) f = 0.0;
-        if (f > 1.0) f = 1.0;
-
-        int si0 = (int)ridx - leftmost;
-        int right_avail = (int)s->avail - 1 - (int)ridx;
-
-        if (right_avail >= leftmost + 1) {
-            for (int c = 0; c < ch; c++) {
-                double v = 0.0;
-                for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-                    double w = coeff[s0][tap] * (1.0 - f) + coeff[s1][tap] * f;
-                    int    si = si0 + tap;
-                    size_t rb_pos;
-                    if (si < 0)
-                        rb_pos = (s->read_idx - (size_t)(-si)) & s->mask;
-                    else if ((size_t)si >= s->avail)
-                        rb_pos = ((s->read_idx + s->avail - 1) & s->mask);
-                    else
-                        rb_pos = ((s->read_idx + (size_t)si) & s->mask);
-                    v += w * (double)s->buf[rb_pos * stride + (size_t)c];
+        if (op) {
+            if (nz < 2 * hl) {
+                int    n = (int)ph;
+                float  b = (float)(ph - (double)n);
+                float  a = 1.0f - b;
+                if (n >= np) n = np - 1;
+                const float *q1 = s->ctab + (size_t)hl * (size_t)n;
+                const float *q2 = s->ctab + (size_t)hl * (size_t)(np - n);
+                for (int i = 0; i < hl; i++) {
+                    s->c1[i] = a * q1[i] + b * q1[i + hl];
+                    s->c2[i] = a * q2[i] + b * q2[i - hl];
                 }
-                planar_out[c][k] = clamp32(v);
+                for (int j = 0; j < nchan; j++) {
+                    const float *x1 = p1 + (size_t)j * (size_t)di;
+                    const float *x2 = p2 + (size_t)j * (size_t)di;
+                    float sum = 1e-20f;
+                    for (int i = 0; i < hl; i++) {
+                        x2--;
+                        sum += *x1++ * s->c1[i] + *x2 * s->c2[i];
+                    }
+                    *op++ = sum - 1e-20f;
+                }
+            } else {
+                for (int j = 0; j < nchan; j++) *op++ = 0.0f;
             }
-            continue;
         }
+        oc--;
 
-        /* Near the end of a buffered block (one-packet jitter cushion at a
-         * packet-arrival boundary), extrapolate the missing lookahead taps
-         * from recent samples with a short polynomial predictor and keep the
-         * same 16-tap kernel.  This stays zero-latency and avoids a kernel
-         * discontinuity at the boundary. */
-        const int K = 6;
-        int nk = (int)s->avail < K ? (int)s->avail : K;
-        for (int c = 0; c < ch; c++) {
-            double delta[6];
-            double v[6];
-            for (int j = 0; j < nk; j++) {
-                size_t pos = (s->read_idx + s->avail - 1 - (size_t)j) & s->mask;
-                v[j] = (double)s->buf[pos * stride + (size_t)c];
-            }
-            for (int j = nk; j < K; j++) v[j] = v[nk - 1];
-            for (int order = 0; order < K; order++) {
-                delta[order] = v[0];
-                for (int j = 0; j < K - 1 - order; j++) v[j] = v[j] - v[j + 1];
-            }
-            double pred[DRIFT_SRC_TAPS / 2 + 3];
-            for (int d = 1; d <= leftmost + 2; d++) {
-                double val = 0.0;
-                double binom = 1.0; /* C(d+j-1, j) */
-                for (int j = 0; j < K; j++) {
-                    if (j > 0) binom *= (double)(d + j - 1) / (double)j;
-                    val += binom * delta[j];
+        double dd = s->qstep - dp;
+        if (fabs(dd) < 1e-20) dp = s->qstep;
+        else dp += s->wstep * dd;
+        ph += dp;
+        if (ph >= (double)np) {
+            int adv = (int)floor(ph / (double)np);
+            ph -= (double)adv * (double)np;
+            nr = adv;
+            in += (unsigned)adv;
+            p1 += adv;
+            if ((int)in >= s->inmax) {
+                int n = 2 * hl - nr;
+                p2 = s->buff;
+                for (int j = 0; j < nchan; j++) {
+                    memmove(p2 + (size_t)j * (size_t)di, p1 + (size_t)j * (size_t)di,
+                            (size_t)n * sizeof(float));
                 }
-                pred[d] = val;
+                in = 0;
+                p1 = s->buff;
+                p2 = p1 + n;
             }
-            double acc = 0.0;
-            for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-                double w = coeff[s0][tap] * (1.0 - f) + coeff[s1][tap] * f;
-                int    si = si0 + tap;
-                double sv;
-                if (si < 0) {
-                    size_t rb_pos = (s->read_idx - (size_t)(-si)) & s->mask;
-                    sv = (double)s->buf[rb_pos * stride + (size_t)c];
-                } else if ((size_t)si >= s->avail) {
-                    int d = si - ((int)s->avail - 1);
-                    if (d <= leftmost + 2) sv = pred[d];
-                    else sv = pred[leftmost + 2];
-                } else {
-                    size_t rb_pos = (s->read_idx + (size_t)si) & s->mask;
-                    sv = (double)s->buf[rb_pos * stride + (size_t)c];
-                }
-                acc += w * sv;
-            }
-            planar_out[c][k] = clamp32(acc);
         }
     }
 
-    double advance  = s->read_frac + (double)max_out * step;
-    size_t consumed = (size_t)advance;
-    if (consumed > s->avail) consumed = s->avail;
-    s->read_frac    = advance - (double)consumed;
-    s->read_idx     = (s->read_idx + consumed) & s->mask;
-    s->avail       -= consumed;
+    s->index = in;
+    s->nread = (unsigned)nr;
+    s->phase = ph;
+    s->pstep = dp;
+    s->nzero = (unsigned)nz;
 
-    return consumed;
+    if (in_data) *in_data = ip;
+    if (in_count) *in_count = ic;
+    if (out_data) *out_data = op;
+    if (out_count) *out_count = oc;
 }

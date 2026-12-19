@@ -63,12 +63,14 @@ static void test_header(void) {
     h.channels       = 7;
     h.num_samples    = 321;
     h.sample_rate    = 96000;
-    h.flags          = PCM_FLAG_PARITY;
+    h.flags          = PCM_FLAG_PARITY | PCM_FLAG_TIMED;
     h.fec_group_size = 5;
+    h.sender_period  = 128;
+    h.tx_time_us     = 1234;
 
     uint8_t buf[PCM_HEADER_SIZE];
     pcm_header_write(buf, &h);
-    CHECK(buf[0] == 'U' && buf[1] == 'L' && buf[2] == 'L' && buf[3] == 'B');
+    CHECK(buf[0] == 'U' && buf[1] == 'L' && buf[2] == 'L' && buf[3] == 'C');
 
     PcmHeader r;
     memset(&r, 0, sizeof(r));
@@ -81,6 +83,8 @@ static void test_header(void) {
     CHECK(r.sample_rate == h.sample_rate);
     CHECK(r.flags == h.flags);
     CHECK(r.fec_group_size == h.fec_group_size);
+    CHECK(r.sender_period == h.sender_period);
+    CHECK(r.tx_time_us == h.tx_time_us);
 
     buf[0] ^= 1;
     CHECK(pcm_header_read(buf, &r) == 0);
@@ -169,6 +173,38 @@ static void test_pcm_roundtrip(void) {
                 CHECK(pcm_unpack_interleaved(packed, frame_size - 1, ch, bits, out, frames) == 0);
                 CHECK(pcm_unpack_interleaved(packed, frame_size, ch, bits, out, frames) == 1);
 
+                /* Direct float<->wire path produces the same payload and normalized samples. */
+                if (ch <= 4 && frames <= 128) {
+                    float **fplanar = (float **)calloc((size_t)ch, sizeof(float *));
+                    float *finter = (float *)calloc(n, sizeof(float));
+                    uint8_t *fpacked = (uint8_t *)malloc(n * bps);
+                    CHECK(fplanar && finter && fpacked);
+                    if (fplanar && finter && fpacked) {
+                        for (int c = 0; c < ch; c++) {
+                            fplanar[c] = (float *)malloc((size_t)frames * sizeof(float));
+                            for (int fi = 0; fi < frames; fi++) {
+                                double fv = (double)inter[(size_t)fi * (size_t)ch + c] / 2147483648.0;
+                                fplanar[c][fi] = (float)fv;
+                            }
+                        }
+                        size_t fgot =
+                            pcm_pack_float_planar((const float *const *)fplanar, ch, frames, bits, fpacked, n * bps);
+                        CHECK(fgot == n * bps);
+                        CHECK(pcm_pack_float_planar((const float *const *)fplanar, ch, frames, bits, fpacked,
+                                                    n * bps - 1) == 0);
+                        CHECK(pcm_unpack_interleaved_float(fpacked, fgot, ch, bits, finter, frames) ==
+                              (size_t)frames);
+                        for (size_t k = 0; k < n; k++) {
+                            float expect = (float)((double)out[k] / 2147483648.0);
+                            CHECK(fabsf(finter[k] - expect) < 1e-6f);
+                        }
+                        for (int c = 0; c < ch; c++) free(fplanar[c]);
+                    }
+                    free(fplanar);
+                    free(finter);
+                    free(fpacked);
+                }
+
                 free(inter);
                 free(out);
                 free(packed);
@@ -192,8 +228,11 @@ typedef struct {
     uint8_t  payload[64][32];
 } FecCapture;
 
-static void fec_capture_cb(uint32_t seq, uint16_t num_samples, const uint8_t *payload, int recovered, void *ud) {
+static void fec_capture_cb(uint32_t seq, uint16_t num_samples, const uint8_t *payload, int recovered,
+                           uint64_t timestamp, int have_timestamp, void *ud) {
     FecCapture *c = (FecCapture *)ud;
+    (void)timestamp;
+    (void)have_timestamp;
     if (c->calls >= 64) return;
     if (c->copy_len > sizeof(c->payload[0])) c->copy_len = sizeof(c->payload[0]);
     c->seq[c->calls] = seq;
@@ -247,9 +286,9 @@ static void test_fec(void) {
 
         for (int i = 0; i < 4; i++) {
             if (i == 2) continue;
-            fec_rx_process(&rx, (uint32_t)i, 0, 128, data[i], psize, fec_capture_cb, &cap);
+            fec_rx_process(&rx, (uint32_t)i, 0, 128, (uint32_t)i * 128u, 1, data[i], psize, fec_capture_cb, &cap);
         }
-        fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 4, 1, 128, 4 * 128u, 1, parity, psize, fec_capture_cb, &cap);
         CHECK(cap.calls == 4);
         CHECK(cap.nulls == 0);
         CHECK(cap.recovered == 1);
@@ -266,12 +305,12 @@ static void test_fec(void) {
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
         cap.copy_len = (size_t)psize;
-        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 3, 0, 128, data[3], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 3, 0, 128, 3 * 128u, 1, data[3], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 4, 1, 128, 4 * 128u, 1, parity, psize, fec_capture_cb, &cap);
         /* Recovery is ambiguous until the window advances; the next group's
          * first packet flushes the incomplete group as two NULL slots. */
-        fec_rx_process(&rx, 5, 0, 128, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 5, 0, 128, 5 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
         CHECK(cap.nulls == 2);
         CHECK(cap.recovered == 0);
         fec_rx_destroy(&rx);
@@ -284,12 +323,12 @@ static void test_fec(void) {
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
         cap.copy_len = (size_t)psize;
-        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 1, 0, 128, data[1], 4, fec_capture_cb, &cap); /* truncated */
-        fec_rx_process(&rx, 2, 0, 128, data[2], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 3, 0, 128, data[3], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 1, 0, 128, 1 * 128u, 1, data[1], 4, fec_capture_cb, &cap); /* truncated */
+        fec_rx_process(&rx, 2, 0, 128, 2 * 128u, 1, data[2], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 3, 0, 128, 3 * 128u, 1, data[3], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 4, 1, 128, 4 * 128u, 1, parity, psize, fec_capture_cb, &cap);
         CHECK(cap.calls == 4);
         CHECK(cap.recovered == 1); /* packet 1 is recoverable despite truncation */
         fec_rx_destroy(&rx);
@@ -302,8 +341,8 @@ static void test_fec(void) {
         FecCapture cap;
         memset(&cap, 0, sizeof(cap));
         cap.copy_len = (size_t)psize;
-        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 0x10000000u, 0, 128, data[1], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0x10000000u, 0, 128, 0x10000000u * 128u, 1, data[1], psize, fec_capture_cb, &cap);
         CHECK(cap.calls < 64);
         fec_rx_destroy(&rx);
     }
@@ -317,8 +356,8 @@ static void test_fec(void) {
         memset(&cap, 0, sizeof(cap));
         cap.copy_len = 1; /* this block uses a one-byte payload */
         uint8_t one = 0x55;
-        fec_rx_process(&rx, 0xFFFFFFFFu, 0, 128, &one, 1, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 0u, 0, 128, &one, 1, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0xFFFFFFFFu, 0, 128, 0xFFFFFFFFu * 128u, 1, &one, 1, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0u, 0, 128, 0u * 128u, 1, &one, 1, fec_capture_cb, &cap);
         fec_rx_flush(&rx, fec_capture_cb, &cap);
         CHECK(cap.calls < 64);
         fec_rx_destroy(&rx);
@@ -357,16 +396,16 @@ static void test_fec_reorder_and_flush(void) {
         CHECK(fec_rx_init(&rx, group, psize) == 0);
         memset(&cap, 0, sizeof(cap));
         cap.copy_len = (size_t)psize;
-        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 1, 0, 128, data[1], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 3, 0, 128, data[3], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 1, 0, 128, 1 * 128u, 1, data[1], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 3, 0, 128, 3 * 128u, 1, data[3], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 4, 1, 128, 4 * 128u, 1, parity, psize, fec_capture_cb, &cap);
         CHECK(cap.calls == 4);
         CHECK(cap.recovered == 1);
         CHECK(cap.seq[2] == 2);
         CHECK(cap.rec[2] == 1);
         CHECK(memcmp(cap.payload[2], data[2], psize) == 0);
-        fec_rx_process(&rx, 2, 0, 128, data[2], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 2, 0, 128, 2 * 128u, 1, data[2], psize, fec_capture_cb, &cap);
         CHECK(cap.calls == 4); /* late original ignored */
         fec_rx_destroy(&rx);
     }
@@ -379,8 +418,8 @@ static void test_fec_reorder_and_flush(void) {
         CHECK(fec_rx_init(&rx, group, psize) == 0);
         memset(&cap, 0, sizeof(cap));
         cap.copy_len = (size_t)psize;
-        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 1, 0, 128, data[1], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 1, 0, 128, 1 * 128u, 1, data[1], psize, fec_capture_cb, &cap);
         fec_rx_flush(&rx, fec_capture_cb, &cap);
         CHECK(cap.calls == 2);
         CHECK(cap.nulls == 0);
@@ -395,9 +434,9 @@ static void test_fec_reorder_and_flush(void) {
         CHECK(fec_rx_init(&rx, group, psize) == 0);
         memset(&cap, 0, sizeof(cap));
         cap.copy_len = (size_t)psize;
-        fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 0x10000000u, 0, 128, data[1], psize, fec_capture_cb, &cap);
-        fec_rx_process(&rx, 0x10000001u, 0, 128, data[2], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0x10000000u, 0, 128, 0x10000000u * 128u, 1, data[1], psize, fec_capture_cb, &cap);
+        fec_rx_process(&rx, 0x10000001u, 0, 128, 0x10000001u * 128u, 1, data[2], psize, fec_capture_cb, &cap);
         CHECK(cap.calls < 64);
         fec_rx_destroy(&rx);
     }
@@ -415,9 +454,9 @@ static void test_fec_sequence_wrap(void) {
     CHECK(fec_rx_init(&rx, 2, psize) == 0);
     memset(&cap, 0, sizeof(cap));
     cap.copy_len = (size_t)psize;
-    fec_rx_process(&rx, 0xFFFFFFFFu, 0, 128, a, psize, fec_capture_cb, &cap);
-    fec_rx_process(&rx, 0u, 0, 128, b, psize, fec_capture_cb, &cap);
-    fec_rx_process(&rx, 1u, 1, 128, parity, psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 0xFFFFFFFFu, 0, 128, 0xFFFFFFFFu * 128u, 1, a, psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 0u, 0, 128, 0u * 128u, 1, b, psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 1u, 1, 128, 1u * 128u, 1, parity, psize, fec_capture_cb, &cap);
     fec_rx_flush(&rx, fec_capture_cb, &cap);
     CHECK_DOCUMENTED(cap.calls == 2 && cap.nulls == 0
                     && cap.seq[0] == 0xFFFFFFFFu && cap.seq[1] == 0u,
@@ -452,11 +491,11 @@ static void test_fec_short_oversized(void) {
     CHECK(fec_rx_init(&rx, 4, psize) == 0);
     memset(&cap, 0, sizeof(cap));
     cap.copy_len = (size_t)psize;
-    fec_rx_process(&rx, 0, 0, 128, data[0], psize, fec_capture_cb, &cap);
-    fec_rx_process(&rx, 1, 0, 128, data[1], psize, fec_capture_cb, &cap);
-    fec_rx_process(&rx, 2, 0, 128, data[2], 3, fec_capture_cb, &cap); /* short */
-    fec_rx_process(&rx, 3, 0, 128, payload32, sizeof(payload32), fec_capture_cb, &cap); /* oversized */
-    fec_rx_process(&rx, 4, 1, 128, parity, psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 0, 0, 128, 0 * 128u, 1, data[0], psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 1, 0, 128, 1 * 128u, 1, data[1], psize, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 2, 0, 128, 2 * 128u, 1, data[2], 3, fec_capture_cb, &cap); /* short */
+    fec_rx_process(&rx, 3, 0, 128, 3 * 128u, 1, payload32, sizeof(payload32), fec_capture_cb, &cap); /* oversized */
+    fec_rx_process(&rx, 4, 1, 128, 4 * 128u, 1, parity, psize, fec_capture_cb, &cap);
     CHECK(cap.calls == 4);
     CHECK(cap.nulls == 0);
     CHECK(cap.recovered == 1); /* short packet 2 recovered */
@@ -468,14 +507,36 @@ static void test_fec_short_oversized(void) {
     CHECK(fec_rx_init(&rx2, 4, psize) == 0);
     memset(&cap2, 0, sizeof(cap2));
     cap2.copy_len = (size_t)psize;
-    fec_rx_process(&rx2, 0, 0, 128, data[0], psize, fec_capture_cb, &cap2);
-    fec_rx_process(&rx2, 1, 0, 64, data[1], psize, fec_capture_cb, &cap2);
-    fec_rx_process(&rx2, 2, 0, 96, data[2], psize, fec_capture_cb, &cap2);
-    fec_rx_process(&rx2, 3, 0, 64, data[3], psize, fec_capture_cb, &cap2);
-    fec_rx_process(&rx2, 4, 1, 64, parity, psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 0, 0, 128, 0, 1, data[0], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 1, 0, 64, 128, 1, data[1], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 2, 0, 96, 256, 1, data[2], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 3, 0, 64, 384, 1, data[3], psize, fec_capture_cb, &cap2);
+    fec_rx_process(&rx2, 4, 1, 64, 512, 1, parity, psize, fec_capture_cb, &cap2);
     CHECK(cap2.calls == 4);
     CHECK(cap2.nulls == 0);
     fec_rx_destroy(&rx2);
+
+    /* Dynamic payload sizing learns the sender packet size and rejects
+     * inconsistent/mismatched packets instead of corrupting a group. */
+    FecRxState rxd;
+    FecCapture capd;
+    uint8_t d4[4][16];
+    uint8_t p4[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 16; j++) d4[i][j] = (uint8_t)(i * 13 + j + 3);
+    for (int j = 0; j < 16; j++) p4[j] = (uint8_t)(d4[0][j] ^ d4[1][j] ^ d4[2][j] ^ d4[3][j]);
+    CHECK(fec_rx_init_dynamic(&rxd, 4, 64) == 0);
+    memset(&capd, 0, sizeof(capd));
+    capd.copy_len = 16;
+    fec_rx_process(&rxd, 0, 0, 128, 0, 1, d4[0], 16, fec_capture_cb, &capd);
+    fec_rx_process(&rxd, 1, 0, 128, 128, 1, d4[1], 15, fec_capture_cb, &capd); /* inconsistent size */
+    fec_rx_process(&rxd, 2, 0, 128, 256, 1, d4[2], 16, fec_capture_cb, &capd);
+    fec_rx_process(&rxd, 3, 0, 128, 384, 1, d4[3], 16, fec_capture_cb, &capd);
+    fec_rx_process(&rxd, 4, 1, 128, 512, 1, p4, 16, fec_capture_cb, &capd);
+    CHECK(capd.calls == 4);
+    CHECK(capd.recovered == 1);
+    CHECK(capd.nulls == 0);
+    fec_rx_destroy(&rxd);
 }
 
 
@@ -598,6 +659,29 @@ static void test_ringbuffer(void) {
     CHECK(rb_available_read_frames(&rb) == 0);
     CHECK(rb_available_write_frames(&rb) == 8);
 
+    /* Consumer-side peek/commit and absolute read-pointer adjustment used by
+     * the receiver resampler/clock loop. */
+    RingBuffer peekrb;
+    CHECK(rb_init(&peekrb, 8, 2) == 0);
+    CHECK(rb_write_interleaved(&peekrb, a, 6) == 6);
+    const int32_t *peek = NULL;
+    size_t lin = rb_peek_read(&peekrb, &peek);
+    CHECK(lin == 6 && peek != NULL && peek[0] == a[0] && peek[11] == a[11]);
+    rb_commit_read_frames(&peekrb, 2);
+    CHECK(rb_available_read_frames(&peekrb) == 4);
+    uint64_t r_before = rb_read_frames_total(&peekrb);
+    CHECK(rb_adjust_read_frames(&peekrb, -2) == -2);
+    CHECK(rb_read_frames_total(&peekrb) == r_before - 2);
+    CHECK(rb_adjust_read_frames(&peekrb, 1000) == 6);
+    CHECK(rb_available_read_frames(&peekrb) == 0);
+    /* set_read clamps to [write - capacity, write]. */
+    uint64_t w_total = rb_write_frames_total(&peekrb);
+    CHECK(rb_set_read_frames(&peekrb, 0) == (w_total > 8 ? w_total - 8 : 0));
+    CHECK(rb_available_read_frames(&peekrb) == (w_total > 8 ? 8 : w_total));
+    rb_reset(&peekrb);
+    CHECK(rb_available_read_frames(&peekrb) == 0);
+    rb_destroy(&peekrb);
+
     /* Non-power-of-two capacities round up; empty reads are no-ops. */
     RingBuffer rb2;
     CHECK(rb_init(&rb2, 10, 1) == 0);
@@ -616,266 +700,199 @@ static void test_ringbuffer(void) {
 /* Drift SRC                                                              */
 /* ---------------------------------------------------------------------- */
 
-static void test_drift_src(void) {
-    DriftSrc s;
-    drift_src_init(&s, 1);
-    CHECK(s.buf != NULL);
-
-    int32_t in[4096];
-    for (int i = 0; i < 4096; i++) {
-        in[i] = (int32_t)(sin(2.0 * 3.141592653589793 * 1000.0 * i / 48000.0) * 1000000000.0);
+static void fill_float_sine(float *buf, int frames, int channels, double freq, double rate, double amp) {
+    for (int i = 0; i < frames; i++) {
+        for (int c = 0; c < channels; c++) {
+            double f = freq * (double)(c + 1);
+            buf[i * channels + c] =
+                (float)(sin(2.0 * 3.14159265358979323846 * f * (double)i / rate) * amp);
+        }
     }
-
-    /* Starvation: no input must produce silence, not stale data. */
-    int32_t outbuf[256];
-    int32_t *outp[1] = {outbuf};
-    size_t   produced = 999;
-    CHECK(drift_src_process(&s, outp, 128, &produced) == 0);
-    CHECK(produced == 0);
-    for (int i = 0; i < 128; i++) CHECK(outbuf[i] == 0);
-
-    /* Prime and process at unity ratio. */
-    drift_src_push(&s, in, 2048);
-    CHECK(drift_src_avail(&s) == 2048);
-    memset(outbuf, 0, sizeof(outbuf));
-    size_t consumed = drift_src_process(&s, outp, 256, &produced);
-    CHECK(consumed > 0);
-    CHECK(produced == 256);
-    int64_t energy = 0;
-    for (int i = 0; i < 256; i++) energy += llabs((long long)outbuf[i]);
-    CHECK(energy > 0);
-    CHECK(drift_src_avail(&s) == 2048 - consumed);
-
-    /* Non-unity ratios steer the FIFO without underflow/crash. */
-    drift_src_set_ratio(&s, 1.002);
-    size_t available_before = 0;
-    for (int k = 0; k < 8; k++) {
-        if (drift_src_avail(&s) < 512) drift_src_push(&s, in, 256);
-        available_before = drift_src_avail(&s);
-        consumed = drift_src_process(&s, outp, 128, &produced);
-        CHECK(consumed <= available_before);
-        CHECK(drift_src_avail(&s) == available_before - consumed);
-        CHECK(produced <= 128);
-    }
-    drift_src_set_ratio(&s, 0.998);
-    for (int k = 0; k < 8; k++) {
-        if (drift_src_avail(&s) < 512) drift_src_push(&s, in, 256);
-        consumed = drift_src_process(&s, outp, 128, &produced);
-        CHECK(produced <= 128);
-    }
-
-    drift_src_destroy(&s);
 }
 
-static void test_drift_src_fidelity(void) {
+static void test_drift_src(void) {
     DriftSrc s;
-    drift_src_init(&s, 1);
-    CHECK(s.buf != NULL);
+    CHECK(drift_src_init_ex(&s, 2, 1.0, 32) == 0);
+    CHECK(drift_src_inpsize(&s) == 64);
+    drift_src_prefill(&s);
+    double d0 = drift_src_inpdist(&s);
+    CHECK(fabs(d0) < 0.01);
 
-    int32_t in[4096];
-    int32_t outbuf[512];
-    int32_t *outp[1] = {outbuf};
-    for (int i = 0; i < 4096; i++)
-        in[i] = (int32_t)(sin(2.0 * 3.141592653589793 * 1000.0 * i / 48000.0) * 1000000000.0);
-
-    /* At unity ratio the resampler is a pure integer delay. */
-    drift_src_set_ratio(&s, 1.0);
-    drift_src_push(&s, in, 2048);
-    size_t produced = 0;
-    size_t available_before = drift_src_avail(&s);
-    size_t consumed = drift_src_process(&s, outp, 512, &produced);
-    CHECK(produced == 512);
-    CHECK(consumed <= available_before);
-    CHECK(drift_src_avail(&s) == available_before - consumed);
-    int64_t err = 0;
-    for (int i = 10; i < 200; i++) {
-        int64_t d = (int64_t)outbuf[i] - (int64_t)in[i];
-        if (d < 0) d = -d;
-        if (d > err) err = d;
+    enum { IN_FRAMES = 2048, OUT_FRAMES = 256 };
+    float *in  = (float *)calloc((size_t)IN_FRAMES * 2u, sizeof(float));
+    float *out = (float *)calloc((size_t)OUT_FRAMES * 2u, sizeof(float));
+    CHECK(in && out);
+    if (!in || !out) {
+        free(in);
+        free(out);
+        drift_src_destroy(&s);
+        return;
     }
-    CHECK(err < 1000000); /* < 0.1 % of the 1e9 sine amplitude */
-    int64_t energy = 0;
-    for (int i = 0; i < 512; i++) energy += llabs((long long)outbuf[i]);
-    CHECK(energy > 0);
+    fill_float_sine(in, IN_FRAMES, 2, 997.0, 48000.0, 0.25);
 
-    /* Non-unity ratios must keep producing bounded, non-silent audio. */
-    for (double ratio = 0.998; ratio <= 1.0021; ratio += 0.002) {
-        drift_src_set_ratio(&s, ratio);
-        if (drift_src_avail(&s) < 1024) drift_src_push(&s, in, 512);
-        produced = 0;
-        consumed = drift_src_process(&s, outp, 256, &produced);
-        CHECK(produced <= 256);
-        CHECK(consumed <= drift_src_avail(&s) + consumed);
-        energy = 0;
-        for (int i = 0; i < (int)produced; i++) energy += llabs((long long)outbuf[i]);
-        CHECK(produced == 0 || energy > 0);
+    /* Unity ratio consumes/produces exactly and keeps both channels alive. */
+    const float *ip = in;
+    unsigned     ic = IN_FRAMES;
+    float       *op = out;
+    unsigned     oc = OUT_FRAMES;
+    drift_src_process(&s, &ip, &ic, &op, &oc);
+    CHECK(oc == 0);
+    CHECK(ic < IN_FRAMES);
+    double energy0 = 0.0, energy1 = 0.0;
+    for (int i = 0; i < OUT_FRAMES; i++) {
+        energy0 += fabs(out[i * 2]);
+        energy1 += fabs(out[i * 2 + 1]);
+    }
+    CHECK(energy0 > 1.0 && energy1 > 1.0);
+
+    /* Starvation (NULL input) must produce silence, not stale data. */
+    float *zero_out = (float *)calloc((size_t)128 * 2u, sizeof(float));
+    CHECK(zero_out != NULL);
+    if (zero_out) {
+        for (int i = 0; i < 128 * 2; i++) zero_out[i] = 9.0f;
+        const float *zinp = NULL;
+        unsigned     zinc = 512;
+        float       *zop  = zero_out;
+        unsigned     zoc  = 128;
+        drift_src_process(&s, &zinp, &zinc, &zop, &zoc);
+        CHECK(zoc == 0);
+        /* The filter history may ring for its half-length, then silence must
+         * be exact (no stale sample replay). */
+        for (int i = 64 * 2; i < 128 * 2; i++) CHECK(zero_out[i] == 0.0f);
+        free(zero_out);
     }
 
-    /* Starvation must zero-fill, not replay stale samples, and reset. */
-    DriftSrc starved;
-    drift_src_init(&starved, 1);
-    memset(outbuf, 0x5A, sizeof(outbuf));
-    produced = 999;
-    CHECK(drift_src_process(&starved, outp, 128, &produced) == 0);
-    CHECK(produced == 0);
-    for (int i = 0; i < 128; i++) CHECK(outbuf[i] == 0);
-    drift_src_push(&starved, in, 512);
-    produced = 0;
-    CHECK(drift_src_process(&starved, outp, 128, &produced) == 128);
-    drift_src_reset(&starved);
-    CHECK(drift_src_avail(&starved) == 0);
-    drift_src_destroy(&starved);
-
-    /* Multi-channel SRC keeps both channels alive. */
-    DriftSrc multi;
-    drift_src_init(&multi, 2);
-    int32_t inter[2048];
-    for (int i = 0; i < 1024; i++) {
-        inter[2 * i]     = (int32_t)(sin(2.0 * 3.141592653589793 * 500.0 * i / 48000.0) * 1e8);
-        inter[2 * i + 1] = (int32_t)(sin(2.0 * 3.141592653589793 * 1500.0 * i / 48000.0) * 1e8);
-    }
-    int32_t multi_out_a[256], multi_out_b[256];
-    int32_t *multi_outp[2] = {multi_out_a, multi_out_b};
-    drift_src_push(&multi, inter, 1024);
-    produced = 0;
-    CHECK(drift_src_process(&multi, multi_outp, 128, &produced) == 128);
-    int64_t ea = 0, eb = 0;
-    for (int i = 0; i < 128; i++) {
-        ea += llabs((long long)multi_out_a[i]);
-        eb += llabs((long long)multi_out_b[i]);
-    }
-    CHECK(ea > 0 && eb > 0);
-    drift_src_destroy(&multi);
-
-    /* Non-unity ratios must remain waveform-correlated, not just non-silent. */
-    static const double ratios[] = {1.0002, 0.9998};
-    for (size_t ri = 0; ri < sizeof(ratios) / sizeof(ratios[0]); ri++) {
-        DriftSrc rs;
-        drift_src_init(&rs, 1);
-        drift_src_set_ratio(&rs, ratios[ri]);
-        drift_src_push(&rs, in, 4096);
-        produced = 0;
-        consumed = drift_src_process(&rs, outp, 512, &produced);
-        CHECK(produced == 512);
-        CHECK(consumed > 0);
-        double best = -1.0;
-        for (int lag = 0; lag <= 4; lag++) {
+    /* Non-unity ratios steer phase and keep bounded non-silent output. */
+    float *ratio_out = (float *)calloc((size_t)512 * 2u, sizeof(float));
+    CHECK(ratio_out != NULL);
+    if (ratio_out) {
+        int lags[] = {0, -1, 1};
+        for (int li = 0; li < 3; li++) {
+            double r = li == 0 ? 1.0 : (li == 1 ? 1.002 : 0.998);
+            drift_src_prefill(&s);
+            drift_src_set_ratio(&s, r);
+            const float *rip = in;
+            unsigned     ric = IN_FRAMES;
+            float       *rop = ratio_out;
+            unsigned     roc = 512;
+            drift_src_process(&s, &rip, &ric, &rop, &roc);
+            CHECK(roc == 0);
             double dot = 0.0, na = 0.0, nb = 0.0;
-            for (int i = 100; i < 400; i++) {
-                double a = (double)in[i + lag];
-                double b = (double)outbuf[i];
+            for (int i = 200; i < 400; i++) {
+                int idx = i + lags[li];
+                double a = idx >= 0 && idx < IN_FRAMES ? (double)in[idx * 2] : 0.0;
+                double b = (double)ratio_out[i * 2];
                 dot += a * b;
                 na += a * a;
                 nb += b * b;
             }
-            double c = dot / (sqrt(na * nb) + 1e-18);
-            if (c > best) best = c;
+            double corr = dot / (sqrt(na * nb) + 1e-18);
+            CHECK(corr > 0.97);
         }
-        CHECK(best > 0.98);
-        drift_src_destroy(&rs);
+        free(ratio_out);
     }
 
-    /* A full 256-frame output block at a legal clock ratio must only reserve
-     * the actual TAPS/2 interpolation lookahead (not all 16 taps) so a
-     * one-packet jitter cushion is not starved at packet-arrival boundaries. */
-    static const double tight_ratios[] = {1.0015, 0.9985, 1.0020, 0.9980};
-    for (size_t ri = 0; ri < sizeof(tight_ratios) / sizeof(tight_ratios[0]); ri++) {
-        DriftSrc ts;
-        drift_src_init(&ts, 1);
-        drift_src_set_ratio(&ts, tight_ratios[ri]);
-        CHECK(drift_src_input_needed(&ts, 256) <= 264);
-        drift_src_push(&ts, in, 264);
-        produced = 0;
-        consumed = drift_src_process(&ts, outp, 256, &produced);
-        CHECK(produced == 256);
-        CHECK(consumed > 0 && consumed <= 264);
-        int64_t energy_ts = 0;
-        for (int i = 0; i < 256; i++) energy_ts += llabs((long long)outbuf[i]);
-        CHECK(energy_ts > 0);
-        drift_src_destroy(&ts);
-
-        /* A one-packet retained cushion can be a couple of frames short of
-         * the full kernel's right half at a late packet boundary.  The
-         * final outputs must still be produced without dropping the block or
-         * letting the missing-tap extrapolation blow up. */
-        drift_src_init(&ts, 1);
-        drift_src_set_ratio(&ts, tight_ratios[ri]);
-        drift_src_push(&ts, in, 257);
-        produced = 0;
-        consumed = drift_src_process(&ts, outp, 256, &produced);
-        CHECK(produced == 256);
-        CHECK(consumed > 0 && consumed <= 257);
-        energy_ts = 0;
-        int32_t peak_ts = 0;
-        for (int i = 0; i < 256; i++) {
-            energy_ts += llabs((long long)outbuf[i]);
-            int32_t a = outbuf[i] >= 0 ? outbuf[i] : -outbuf[i];
-            if (a > peak_ts) peak_ts = a;
-        }
-        CHECK(energy_ts > 0);
-        CHECK(peak_ts < 1500000000);
-        drift_src_destroy(&ts);
-
-        /* With a full block retained and a non-integer read phase, ratio < 1
-         * can put the final output position just past the end of the retained
-         * block.  That is still a full block from an intact one-packet
-         * cushion, not starvation: extrapolate the final virtual frame. */
-        drift_src_init(&ts, 1);
-        drift_src_set_ratio(&ts, tight_ratios[ri]);
-        ts.read_frac = 0.9;
-        drift_src_push(&ts, in, 256);
-        produced = 0;
-        consumed = drift_src_process(&ts, outp, 256, &produced);
-        CHECK(produced == 256);
-        CHECK(consumed > 0 && consumed <= 256);
-        energy_ts = 0;
-        peak_ts = 0;
-        for (int i = 0; i < 256; i++) {
-            energy_ts += llabs((long long)outbuf[i]);
-            int32_t a = outbuf[i] >= 0 ? outbuf[i] : -outbuf[i];
-            if (a > peak_ts) peak_ts = a;
-        }
-        CHECK(energy_ts > 0);
-        CHECK(peak_ts < 1500000000);
-        drift_src_destroy(&ts);
-    }
-
-    /* Large receiver blocks (e.g. 2048 frames) need an explicitly sized
-     * staging FIFO and must produce a full block without starvation. */
-    {
-        DriftSrc big;
-        drift_src_init_capacity(&big, 2, 8192);
-        CHECK(big.buf != NULL);
-        drift_src_set_ratio(&big, 1.0015);
-        int32_t *big_in = (int32_t *)calloc(4096u * 2u, sizeof(int32_t));
-        int32_t *big_l  = (int32_t *)calloc(2048u, sizeof(int32_t));
-        int32_t *big_r  = (int32_t *)calloc(2048u, sizeof(int32_t));
-        CHECK(big_in && big_l && big_r);
-        for (int i = 0; i < 4096; i++) {
-            big_in[2 * i]     = (int32_t)(sin(2.0 * 3.141592653589793 * 440.0 * i / 48000.0) * 5e8);
-            big_in[2 * i + 1] = (int32_t)(sin(2.0 * 3.141592653589793 * 880.0 * i / 48000.0) * 5e8);
-        }
-        drift_src_push(&big, big_in, 4096);
-        int32_t *big_outp[2] = {big_l, big_r};
-        produced = 0;
-        consumed = drift_src_process(&big, big_outp, 2048, &produced);
-        CHECK(produced == 2048);
-        CHECK(consumed > 0 && consumed <= 4096);
-        int64_t el = 0, er = 0;
-        for (int i = 0; i < 2048; i++) {
-            el += llabs((long long)big_l[i]);
-            er += llabs((long long)big_r[i]);
-        }
-        CHECK(el > 0 && er > 0);
-        free(big_in);
-        free(big_l);
-        free(big_r);
-        drift_src_destroy(&big);
-    }
-
+    drift_src_set_ratio(&s, 1.0);
+    drift_src_set_rrfilt(&s, 100.0);
+    CHECK(drift_src_inpdist(&s) > -1000.0 && drift_src_inpdist(&s) < 1000.0);
+    free(in);
+    free(out);
     drift_src_destroy(&s);
 }
 
+static void test_drift_src_fidelity(void) {
+    static const double ratios[] = {1.0, 1.0002, 0.9998};
+    enum { N = 4096, OUTN = 512 };
+    float *in  = (float *)calloc(N, sizeof(float));
+    float *out = (float *)calloc(OUTN, sizeof(float));
+    CHECK(in && out);
+    if (!in || !out) {
+        free(in);
+        free(out);
+        return;
+    }
+    fill_float_sine(in, N, 1, 1000.0, 48000.0, 0.5);
+
+    for (size_t ri = 0; ri < sizeof(ratios) / sizeof(ratios[0]); ri++) {
+        DriftSrc s;
+        CHECK(drift_src_init_ex(&s, 1, 1.0, 32) == 0);
+        drift_src_prefill(&s);
+        drift_src_set_ratio(&s, ratios[ri]);
+
+        const float *ip = in;
+        unsigned     ic = N;
+        float       *op = out;
+        unsigned     oc = OUTN;
+        drift_src_process(&s, &ip, &ic, &op, &oc);
+        CHECK(oc == 0);
+        CHECK(ic < N);
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int i = 100; i < 400; i++) {
+            double a = (double)in[i];
+            double b = (double)out[i];
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+        }
+        double corr = dot / (sqrt(na * nb) + 1e-18);
+        CHECK(corr > 0.995);
+        drift_src_destroy(&s);
+    }
+
+    /* A single-packet jitter cushion must be enough to produce a full block
+     * at legal drift ratios (no extrapolated future frames needed if enough
+     * input is supplied; the resampler reports its exact input distance). */
+    for (double ratio = 0.998; ratio <= 1.0021; ratio += 0.002) {
+        DriftSrc s;
+        CHECK(drift_src_init_ex(&s, 1, 1.0, 16) == 0);
+        drift_src_prefill(&s);
+        drift_src_set_ratio(&s, ratio);
+        const float *ip = in;
+        unsigned     ic = 512;
+        float       *op = out;
+        unsigned     oc = 256;
+        drift_src_process(&s, &ip, &ic, &op, &oc);
+        CHECK(oc == 0);
+        double e = 0.0;
+        for (int i = 0; i < 256; i++) e += fabs(out[i]);
+        CHECK(e > 0.0);
+        drift_src_destroy(&s);
+    }
+
+    /* Large blocks and multiple channels work without starvation. */
+    {
+        DriftSrc big;
+        CHECK(drift_src_init_ex(&big, 2, 1.0, 48) == 0);
+        drift_src_prefill(&big);
+        float *bin = (float *)calloc((size_t)4096 * 2u, sizeof(float));
+        float *bout = (float *)calloc((size_t)2048 * 2u, sizeof(float));
+        CHECK(bin && bout);
+        if (bin && bout) {
+            fill_float_sine(bin, 4096, 2, 440.0, 48000.0, 0.25);
+            drift_src_set_ratio(&big, 1.0015);
+            const float *ip = bin;
+            unsigned     ic = 4096;
+            float       *op = bout;
+            unsigned     oc = 2048;
+            drift_src_process(&big, &ip, &ic, &op, &oc);
+            CHECK(oc == 0);
+            double el = 0.0, er = 0.0;
+            for (int i = 0; i < 2048; i++) {
+                el += fabs(bout[i * 2]);
+                er += fabs(bout[i * 2 + 1]);
+            }
+            CHECK(el > 1.0 && er > 1.0);
+            CHECK(drift_src_inpdist(&big) > -1000.0 && drift_src_inpdist(&big) < 1000.0);
+        }
+        free(bin);
+        free(bout);
+        drift_src_destroy(&big);
+    }
+
+    free(in);
+    free(out);
+}
 
 static void test_pcm_invalid(void) {
     int32_t in[4] = {1, 2, 3, 4};

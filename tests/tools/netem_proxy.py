@@ -28,9 +28,9 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Optional
 
-ULLB_MAGIC = 0x424C4C55
-HEADER_SIZE = 28
-HEADER_STRUCT = struct.Struct("<IIQBBHIBBH")
+ULLB_MAGIC = 0x434C4C55  # v3 "ULLC"
+HEADER_SIZE = 32
+HEADER_STRUCT = struct.Struct("<IIQBBHIBBHI")
 
 
 @dataclass
@@ -104,7 +104,7 @@ PROFILES = {
 def parse_ullb(data: bytes) -> Optional[dict]:
     if len(data) < HEADER_SIZE:
         return None
-    magic, seq, ts, bits, ch, samples, rate, flags, fec, _reserved = HEADER_STRUCT.unpack_from(data, 0)
+    magic, seq, ts, bits, ch, samples, rate, flags, fec, sender_period, tx_time_us = HEADER_STRUCT.unpack_from(data, 0)
     if magic != ULLB_MAGIC:
         return None
     return {
@@ -116,6 +116,8 @@ def parse_ullb(data: bytes) -> Optional[dict]:
         "sample_rate": rate,
         "flags": flags,
         "fec_group": fec,
+        "sender_period": sender_period,
+        "tx_time_us": tx_time_us,
     }
 
 

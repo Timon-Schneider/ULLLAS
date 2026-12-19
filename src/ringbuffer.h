@@ -58,6 +58,18 @@ void rb_destroy(RingBuffer *rb);
 /* Frame-counted accessors. Callers always speak frames now. */
 size_t rb_available_read_frames(const RingBuffer *rb);
 size_t rb_available_write_frames(const RingBuffer *rb);
+uint64_t rb_write_frames_total(const RingBuffer *rb);
+uint64_t rb_read_frames_total(const RingBuffer *rb);
+
+/* Consumer-side absolute frame counter controls (audio thread only). */
+uint64_t rb_set_read_frames(RingBuffer *rb, uint64_t target);
+int64_t  rb_adjust_read_frames(RingBuffer *rb, int64_t delta);
+
+/* Zero-copy consumer peek: returns a contiguous interleaved span without
+ * advancing the read pointer.  The caller must commit consumed frames with
+ * rb_commit_read_frames() before the next peek. */
+size_t rb_peek_read(RingBuffer *rb, const int32_t **out_ptr);
+void   rb_commit_read_frames(RingBuffer *rb, size_t frames);
 
 /* Planar write (channel[ch][i] = sample). Returns frames actually written. */
 size_t rb_write(RingBuffer *rb, const int32_t *const *channels, size_t frames);

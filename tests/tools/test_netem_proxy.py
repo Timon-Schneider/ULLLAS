@@ -12,7 +12,7 @@ from netem_proxy import Emulator, HEADER_SIZE, HEADER_STRUCT, ULLB_MAGIC
 
 def make_packet(seq: int, payload: bytes = b"\x01" * 128) -> bytes:
     return HEADER_STRUCT.pack(ULLB_MAGIC, seq, seq * 128, 24, 2, 128,
-                              48000, 0, 0, 0) + payload
+                              48000, 0, 0, 128, 0) + payload
 
 
 def args_for(profile: str) -> argparse.Namespace:
@@ -99,8 +99,8 @@ class NetemContractTests(unittest.TestCase):
     def test_packet_header_is_recognized(self) -> None:
         # Guard against the emulator parsing a different header layout than
         # fuzz_udp/run_suite use.
-        self.assertEqual(HEADER_SIZE, struct.calcsize("<IIQBBHIBBH"))
-        self.assertEqual(HEADER_SIZE, 28)
+        self.assertEqual(HEADER_SIZE, struct.calcsize("<IIQBBHIBBHI"))
+        self.assertEqual(HEADER_SIZE, 32)
 
     def test_packet_sample_size_telemetry(self) -> None:
         emu = Emulator(args_for("clean"))
@@ -109,7 +109,7 @@ class NetemContractTests(unittest.TestCase):
             for i, ns in enumerate(packet_sizes):
                 payload = b"\x01" * (ns * 2 * 3)
                 pkt = HEADER_STRUCT.pack(ULLB_MAGIC, i, i * ns, 24, 2, ns,
-                                         48000, 0, 0, 0) + payload
+                                         48000, 0, 0, 128, 0) + payload
                 emu.impair(pkt, i * 0.001)
             d = emu.stats.as_dict()
             self.assertEqual(d["min_num_samples"], 16)

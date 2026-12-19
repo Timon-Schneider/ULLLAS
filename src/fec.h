@@ -52,20 +52,25 @@ void           fec_tx_clear_after_emit(FecTxState *st);
 
 /* ---------- receiver ---------- */
 
-typedef void (*FecRxEmitCb)(uint32_t seq, uint16_t num_samples, const uint8_t *payload, int recovered, void *userdata);
+typedef void (*FecRxEmitCb)(uint32_t seq, uint16_t num_samples, const uint8_t *payload, int recovered,
+                           uint64_t timestamp, int have_timestamp, void *userdata);
 
 typedef struct {
     int      enabled;
     int      group_size;
     int      window_size; /* N+1 */
     size_t   payload_size;
+    size_t   slot_stride; /* allocated bytes per slot */
+    int      dynamic_payload; /* learn payload_size from first sender packet */
     uint16_t expected_num_samples; /* learned from first data packet */
 
     /* Window ring: window_size slots. Each slot holds one packet's
      * payload + metadata + a kind tag (data/parity/empty). */
-    uint8_t  *payloads;     /* window_size * payload_size */
-    uint8_t  *slot_kind;    /* 0=empty, 1=data, 2=parity */
+    uint8_t  *payloads;     /* window_size * slot_stride */
+    uint8_t  *slot_kind;    /* 0=empty, 1=data, 2=parity, 3=recovered */
     uint16_t *slot_samples; /* num_samples per slot */
+    uint64_t *slot_timestamps;
+    uint8_t  *slot_timestamp_valid;
 
     uint32_t head_seq; /* seq of the oldest slot (slot 0) */
     int      head_idx; /* slot index of head (rotates) */
@@ -79,6 +84,10 @@ typedef struct {
 } FecRxState;
 
 int  fec_rx_init(FecRxState *st, int group_size, size_t payload_size);
+/* Allocate slot storage for up to max_payload_size and learn the actual
+ * sender payload size/num_samples from the first packet (allows sender and
+ * receiver --buffer sizes to differ under FEC). */
+int  fec_rx_init_dynamic(FecRxState *st, int group_size, size_t max_payload_size);
 void fec_rx_destroy(FecRxState *st);
 
 /* Feed an incoming packet to the FEC receive logic. Any data packets
@@ -86,8 +95,9 @@ void fec_rx_destroy(FecRxState *st);
  * emitted via `emit` in seq order. `emit` may also be called with
  * NULL payload when a slot is irrecoverably lost (caller fills via
  * PLC). */
-void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_samples, const uint8_t *payload,
-                    size_t payload_len, FecRxEmitCb emit, void *userdata);
+void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_samples, uint64_t timestamp,
+                    int have_timestamp, const uint8_t *payload, size_t payload_len, FecRxEmitCb emit,
+                    void *userdata);
 
 /* Flush all remaining slots in the window (called on shutdown or stream
  * restart). */

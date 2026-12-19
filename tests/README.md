@@ -86,11 +86,11 @@ Notable full-matrix groups:
 - `clean_*`, `clean_multitone_24`, `clean_sweep_24`, `clean_noise_bw_24`: strict clean gates on tone, multi-tone, sweep and band-limited-noise probes.
 - `clean_4ch`, `clean_44k1`, `clean_96k`, `clean_float64`, `clean_wav16/24/32`: channel count, sample-rate and input-format coverage.
 - `clean_4ch_reversed_map`: simulated non-sequential `--out-channels` mapping; `format_mismatch`: bit-depth mismatch must not decode silently.
-- `clean_drift_comp_0ppm`: 0 ppm drift-comp control; currently fails on real SRC distortion.
+- `clean_drift_comp_0ppm`: 0 ppm drift-comp control; the polyphase SRC path must be transparent.
 - `drift_measure_tx_plus_500ppm`: validates the buffer-slope drift estimator against a known clock error.
 - `drift_comp_tx/rx_*`, `drift_comp_*_1500ppm`, `drift_comp_pitch_*`: independent sender/receiver clock errors in both directions; quality/pitch/buffer failures are real test failures.
 - `drift_comp_rx_plus_1500ppm_jitter1` / `drift_comp_tx_minus_1500ppm_jitter1`: one-packet jitter cushion with an independent clock in both directions; a full 256-frame output block must still be produced from the retained cushion when a packet-arrival boundary lands late, without increasing buffer target or latency.
-- `drift_comp_sched_jitter_rx_jitter1`: deterministic receiver callback timestamp jitter on a one-packet drift-comp stream; untrusted clock-rate fits must be ignored instead of driving the SRC ratio into a buffer-starving limit cycle.
+- `drift_comp_sched_jitter_rx_jitter1`: deterministic receiver callback timestamp jitter on a one-packet drift-comp stream; the delay-lock loop must stay stable instead of driving the SRC ratio into a buffer-starving limit cycle.
 - `drift_comp_jitter1_blackout_recovery`: after an outage drains the one-packet cushion, drift-comp must re-prime the full jitter target instead of accumulating hundreds of follow-on underruns during a slow trim recovery.
 - `drift_no_comp_tx_minus_1500ppm`: a sensitivity control; the suite requires the uncompensated stream to actually degrade.
 - `buffer_soak_0ppm`: 0 ppm drift-comp buffer gate.
@@ -201,9 +201,10 @@ sender capture to receiver playback; a true microphone -> speaker -> microphone
 two-way loop additionally needs a real hardware/VB-Cable loopback.
 
 Clock-drift scenarios set **sender and receiver clock errors independently**
-(`ULLLAS_TEST_TX_CLOCK_PPM`, `ULLLAS_TEST_RX_CLOCK_PPM`).  `--drift-comp` now
-uses a least-squares sender/receiver rate estimate as feed-forward plus a slow
-buffer trim; it does not reserve extra playback buffers.  The report includes:
+(`ULLLAS_TEST_TX_CLOCK_PPM`, `ULLLAS_TEST_RX_CLOCK_PPM`).  `--drift-comp` uses
+a zita-resampler-style polyphase SRC (`inpdist` included in the delay error)
+with sender-clock feed-forward and a damped PI delay-lock loop; it does not
+reserve extra playback buffers.  The report includes:
 
 - pitch deviation (cents) over the session
 - buffer target/min/p5/median, SRC ratio range and slew
@@ -216,8 +217,8 @@ buffer trim; it does not reserve extra playback buffers.  The report includes:
   diagnostic variant.
 - `drift_no_comp_tx_minus_1500ppm`: sensitivity control; it fails the run if
   the configured drift does not actually produce degradation.
-- `clean_drift_comp_0ppm`: a 0 ppm control; a correct drift-comp path should
-  be transparent.
+- `clean_drift_comp_0ppm`: a 0 ppm control; a correct drift-comp path must be
+  transparent (bit-near-exact polyphase path).
 
 The drift suite uses 1500 ppm for 10 s (or 200 ppm for 10 s in the legacy
 cases); 200 ppm for 10 s is only 2 ms of accumulated error and is below the

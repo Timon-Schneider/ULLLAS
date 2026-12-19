@@ -23,16 +23,16 @@ import sys
 import time
 from pathlib import Path
 
-MAGIC = 0x424C4C55
-HEADER = struct.Struct("<IIQBBHIBBH")
-HEADER_SIZE = 28
+MAGIC = 0x434C4C55  # v3 "ULLC"
+HEADER = struct.Struct("<IIQBBHIBBHI")
+HEADER_SIZE = 32
 
 
 def make_header(seq: int, bits: int = 24, channels: int = 2,
                 samples: int = 128, rate: int = 48000,
                 flags: int = 0, fec: int = 0) -> bytes:
     return HEADER.pack(MAGIC, seq & 0xFFFFFFFF, seq * 128, bits, channels,
-                       samples, rate, flags, fec, 0)
+                       samples, rate, flags, fec, 128, 0)
 
 
 def make_payload(samples: int, channels: int, bits: int, rng: random.Random) -> bytes:
@@ -77,16 +77,16 @@ def build_packet(rng: random.Random, seq: int, mode: str) -> bytes:
         header = make_header(seq, rng.choice([16, 24, 32]), rng.choice([1, 2, 16]),
                              rng.choice([1, 128, 65535]), 48000,
                              rng.randrange(4), rng.randrange(20))
-        n = rng.choice([0, 1, 7, 27, 28, 64, 512, 1468, 4096])
+        n = rng.choice([0, 1, 7, 31, 32, 64, 512, 1468, 4096])
         return header + bytes(rng.randrange(256) for _ in range(n))
     if choice < 0.60:
         # Header fields completely random but keep magic.
-        raw = bytearray(rng.randrange(256) for _ in range(rng.choice([28, 29, 64, 256])))
+        raw = bytearray(rng.randrange(256) for _ in range(rng.choice([32, 33, 64, 256])))
         raw[:4] = struct.pack("<I", MAGIC)
         return bytes(raw)
     if choice < 0.75:
         # Random bytes, sometimes with magic at the front.
-        n = rng.choice([0, 1, 12, 27, 28, 100, 1500])
+        n = rng.choice([0, 1, 12, 31, 32, 100, 1500])
         raw = bytearray(rng.randrange(256) for _ in range(n))
         if n >= 4 and rng.random() < 0.5:
             raw[:4] = struct.pack("<I", MAGIC)

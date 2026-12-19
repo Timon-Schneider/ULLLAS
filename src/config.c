@@ -88,7 +88,7 @@ static int parse_option_uint(const char *option, const char *value, unsigned lon
 
 void config_print_usage(const char *prog) {
     fprintf(stderr,
-            "ULLLAS - Ultra Low Latency LAN Audio Streamer v2.0.14\n\n"
+            "ULLLAS - Ultra Low Latency LAN Audio Streamer v2.1.0\n\n"
             "Usage: %s <mode> [options]\n\n"
             "Modes:\n"
             "  send     Capture local audio and stream to network\n"
@@ -118,10 +118,10 @@ void config_print_usage(const char *prog) {
             "  --fec <N>              Enable XOR forward error correction. Sender emits a parity\n"
             "                          packet every N data packets. Receiver delays playback by\n"
             "                          one FEC group (N+1 packets) to enable recovery. Adds latency.\n"
-            "                          N in [2..16].\n"
+            "                          N in [2..16]. Sender and receiver --fec must match.\n"
             "  --drift-comp           Enable clock-drift compensation (receiver). Smoothly adjusts the\n"
-            "                          sample rate to track the sender's clock over long sessions.\n"
-            "                          Uses a feed-forward clock-rate estimate and a small SRC history.\n"
+            "                          sample rate via a polyphase SRC to track the sender's clock.\n"
+            "                          Delay-lock loop; exact filter-distance latency accounting.\n"
             "  --list-devices         List available audio devices and exit\n"
             "  --verbose              Verbose output (peak levels in status)\n\n"
             "Multicast (default): one sender reaches all receivers on the LAN.\n"

@@ -1,6 +1,7 @@
 #include "network.h"
 #include "pcm_proto.h"
 #include "udp_chunk.h"
+#include "ull_atomic.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +101,8 @@ int udp_sender_init(UdpSender *tx, const char *target_addr, uint16_t port, const
     tx->sample_rate = sample_rate;
     tx->channels    = channels;
     tx->bit_depth   = bit_depth;
+    tx->period_frames = samples_per_audio_buffer > 0 && samples_per_audio_buffer <= 65535
+                            ? (uint16_t)samples_per_audio_buffer : 0;
 
     int max_per_packet = udp_compute_max_samples_per_packet(channels, bit_depth);
     if (max_per_packet <= 0) {
@@ -157,9 +160,9 @@ int udp_sender_init(UdpSender *tx, const char *target_addr, uint16_t port, const
         unsigned char ttl = 32;
         setsockopt(tx->sock, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl, sizeof(ttl));
 
-        /* Disable loopback - the sender doesn't need to hear itself.
-         * This avoids extra kernel work on every send. */
-        unsigned char loop = 0;
+        /* Keep loopback enabled: same-host receivers/tests and a second local
+         * instance must still receive the multicast stream. */
+        unsigned char loop = 1;
         setsockopt(tx->sock, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&loop, sizeof(loop));
 
         if (iface_addr && strcmp(iface_addr, "0.0.0.0") != 0) {
@@ -170,6 +173,19 @@ int udp_sender_init(UdpSender *tx, const char *target_addr, uint16_t port, const
                 fprintf(stderr, "udp_sender_init: invalid iface '%s'\n", iface_addr);
             }
         }
+    } else {
+        /* Connected unicast UDP avoids per-send destination route lookup and
+         * lets the kernel filter stray traffic. */
+        if (connect(tx->sock, (struct sockaddr *)&tx->target_addr, sizeof(tx->target_addr)) < 0) {
+            perror("connect");
+            close_socket(tx->sock);
+            tx->sock = ULLLAS_INVALID_SOCKET;
+            free(tx->packet_buf);
+            tx->packet_buf = NULL;
+            fec_tx_destroy(&tx->fec);
+            return -1;
+        }
+        tx->connected = 1;
     }
 
     /* Non-blocking so the audio callback never stalls on a full send
@@ -198,22 +214,26 @@ void udp_sender_destroy(UdpSender *tx) {
 }
 
 static int send_one(UdpSender *tx, const uint8_t *buf, size_t len) {
-    int sent = (int)sendto(tx->sock, (const char *)buf, (int)len, 0, (struct sockaddr *)&tx->target_addr,
+    int sent;
+    if (tx->connected) {
+        sent = (int)send(tx->sock, (const char *)buf, (int)len, 0);
+    } else {
+        sent = (int)sendto(tx->sock, (const char *)buf, (int)len, 0, (struct sockaddr *)&tx->target_addr,
                             sizeof(tx->target_addr));
+    }
     if (sent < 0) {
         int e = sockerr;
+        ull_atomic_add_u64((uint64_t *)&tx->total_send_errors, 1);
         if (e == EWOULDBLOCK_ERR) {
-            tx->total_send_errors++;
             return 0;
         }
-        tx->total_send_errors++;
         return -1;
     }
     return sent;
 }
 
 static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int channels_count, int samples,
-                            int sample_offset) {
+                            int sample_offset, int timed, uint32_t dtime_us) {
     PcmHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic          = PCM_PROTO_MAGIC;
@@ -223,8 +243,10 @@ static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int c
     hdr.channels       = (uint8_t)channels_count;
     hdr.num_samples    = (uint16_t)samples;
     hdr.sample_rate    = (uint32_t)tx->sample_rate;
-    hdr.flags          = 0;
+    hdr.flags          = (timed && sample_offset == 0) ? PCM_FLAG_TIMED : 0;
     hdr.fec_group_size = (uint8_t)tx->fec_group_size;
+    hdr.sender_period  = tx->period_frames;
+    hdr.tx_time_us     = (timed && sample_offset == 0) ? dtime_us : 0;
 
     pcm_header_write(tx->packet_buf, &hdr);
 
@@ -246,8 +268,8 @@ static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int c
     int rc = send_one(tx, tx->packet_buf, total);
     if (rc < 0) return -1;
 
-    tx->total_packets_tx++;
-    tx->total_frames_tx += (uint64_t)samples;
+    ull_atomic_add_u64((uint64_t *)&tx->total_packets_tx, 1);
+    ull_atomic_add_u64((uint64_t *)&tx->total_frames_tx, (uint64_t)samples);
     tx->sequence++;
 
     /* Feed the data payload into the FEC accumulator, and emit a
@@ -258,14 +280,15 @@ static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int c
             PcmHeader p = hdr;
             p.seq       = tx->sequence;
             p.flags     = PCM_FLAG_PARITY;
+            p.tx_time_us = 0;
             p.timestamp = tx->timestamp + (uint64_t)sample_offset;
             pcm_header_write(tx->packet_buf, &p);
             memcpy(tx->packet_buf + PCM_HEADER_SIZE, fec_tx_parity_buf(&tx->fec), pcm_len);
             int rcp = send_one(tx, tx->packet_buf, total);
             fec_tx_clear_after_emit(&tx->fec);
             if (rcp >= 0) {
-                tx->total_packets_tx++;
-                tx->total_fec_parity_tx++;
+                ull_atomic_add_u64((uint64_t *)&tx->total_packets_tx, 1);
+                ull_atomic_add_u64((uint64_t *)&tx->total_fec_parity_tx, 1);
             }
             tx->sequence++;
         }
@@ -274,7 +297,8 @@ static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int c
     return 0;
 }
 
-int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int channels_count, int samples) {
+int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int channels_count, int samples,
+                           int timed, uint32_t dtime_us) {
     if (!tx->running) return -1;
     if (samples <= 0 || channels_count <= 0) return -1;
 
@@ -288,7 +312,7 @@ int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int ch
         int remaining = samples - offset;
         int left      = packets - i;
         int chunk     = udp_chunk_size(remaining, left, max_per_pkt);
-        if (emit_data_packet(tx, channels, channels_count, chunk, offset) < 0) {
+        if (emit_data_packet(tx, channels, channels_count, chunk, offset, timed, dtime_us) < 0) {
             /* Hard error - keep going so audio doesn't stall, but
              * count it. */
         }
@@ -296,4 +320,24 @@ int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int ch
     }
     tx->timestamp += (uint64_t)samples;
     return 0;
+}
+
+int udp_sender_send_control(UdpSender *tx, uint8_t flags) {
+    if (!tx || !tx->running) return -1;
+    PcmHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic          = PCM_PROTO_MAGIC;
+    hdr.seq            = tx->sequence;
+    hdr.timestamp      = tx->timestamp;
+    hdr.bit_depth      = (uint8_t)tx->bit_depth;
+    hdr.channels       = (uint8_t)tx->channels;
+    hdr.num_samples    = 0;
+    hdr.sample_rate    = (uint32_t)tx->sample_rate;
+    hdr.flags          = flags;
+    hdr.fec_group_size = (uint8_t)tx->fec_group_size;
+    hdr.sender_period  = tx->period_frames;
+    hdr.tx_time_us     = 0;
+    pcm_header_write(tx->packet_buf, &hdr);
+    int rc = send_one(tx, tx->packet_buf, PCM_HEADER_SIZE);
+    return rc < 0 ? -1 : 0;
 }

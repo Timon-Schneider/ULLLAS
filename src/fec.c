@@ -58,18 +58,23 @@ static void fec_tx_reset_after_emit(FecTxState *st) {
 
 /* ---------- receiver ---------- */
 
-int fec_rx_init(FecRxState *st, int group_size, size_t payload_size) {
+static int fec_rx_alloc(FecRxState *st, int group_size, size_t slot_stride, int dynamic) {
     memset(st, 0, sizeof(*st));
     if (group_size < 2 || group_size > FEC_MAX_GROUP) return -1;
-    if (payload_size == 0) return -1;
+    if (slot_stride == 0) return -1;
 
-    st->group_size  = group_size;
-    st->window_size = group_size + 1;
-    st->payload_size = payload_size;
-    st->payloads     = (uint8_t *)calloc((size_t)st->window_size, payload_size);
-    st->slot_kind    = (uint8_t *)calloc((size_t)st->window_size, 1);
-    st->slot_samples = (uint16_t *)calloc((size_t)st->window_size, sizeof(uint16_t));
-    if (!st->payloads || !st->slot_kind || !st->slot_samples) {
+    st->group_size      = group_size;
+    st->window_size     = group_size + 1;
+    st->payload_size    = dynamic ? 0 : slot_stride;
+    st->slot_stride     = slot_stride;
+    st->dynamic_payload = dynamic;
+    st->payloads        = (uint8_t *)calloc((size_t)st->window_size, slot_stride);
+    st->slot_kind       = (uint8_t *)calloc((size_t)st->window_size, 1);
+    st->slot_samples    = (uint16_t *)calloc((size_t)st->window_size, sizeof(uint16_t));
+    st->slot_timestamps = (uint64_t *)calloc((size_t)st->window_size, sizeof(uint64_t));
+    st->slot_timestamp_valid = (uint8_t *)calloc((size_t)st->window_size, 1);
+    if (!st->payloads || !st->slot_kind || !st->slot_samples || !st->slot_timestamps ||
+        !st->slot_timestamp_valid) {
         fec_rx_destroy(st);
         return -1;
     }
@@ -83,20 +88,33 @@ int fec_rx_init(FecRxState *st, int group_size, size_t payload_size) {
     return 0;
 }
 
+int fec_rx_init(FecRxState *st, int group_size, size_t payload_size) {
+    return fec_rx_alloc(st, group_size, payload_size, 0);
+}
+
+int fec_rx_init_dynamic(FecRxState *st, int group_size, size_t max_payload_size) {
+    return fec_rx_alloc(st, group_size, max_payload_size, 1);
+}
+
 void fec_rx_destroy(FecRxState *st) {
     if (!st) return;
     free(st->payloads);
     free(st->slot_kind);
     free(st->slot_samples);
+    free(st->slot_timestamps);
+    free(st->slot_timestamp_valid);
     st->payloads     = NULL;
     st->slot_kind    = NULL;
     st->slot_samples = NULL;
+    st->slot_timestamps = NULL;
+    st->slot_timestamp_valid = NULL;
     st->enabled      = 0;
 }
 
 void fec_rx_reset(FecRxState *st) {
     if (!st->enabled) return;
     memset(st->slot_kind, 0, (size_t)st->window_size);
+    memset(st->slot_timestamp_valid, 0, (size_t)st->window_size);
     st->head_seq     = 0;
     st->head_idx     = 0;
     st->head_off     = 0;
@@ -117,7 +135,9 @@ static void emit_head_slot(FecRxState *st, FecRxEmitCb emit, void *ud) {
     uint8_t   kind = st->slot_kind[idx];
     uint32_t  seq  = st->head_seq;
     uint16_t  ns   = st->slot_samples[idx];
-    uint8_t  *pl   = st->payloads + (size_t)idx * st->payload_size;
+    uint8_t  *pl   = st->payloads + (size_t)idx * st->slot_stride;
+    int       have_ts = st->slot_timestamp_valid[idx] != 0;
+    uint64_t  ts      = st->slot_timestamps[idx];
 
     /* The last slot of each group is the parity position, not an audio
      * packet.  Track the position within the group directly instead of
@@ -129,23 +149,42 @@ static void emit_head_slot(FecRxState *st, FecRxEmitCb emit, void *ud) {
     if (kind == 1 || kind == 3) {
         /* kind 3 = reconstructed from parity.  Propagate that to callers so
          * receiver statistics can distinguish recovery from a normal packet. */
-        emit(seq, ns, pl, kind == 3, ud);
+        emit(seq, ns, pl, kind == 3, ts, have_ts, ud);
     } else if (kind == 0 && !parity_pos) {
         st->unrecoverable_count++;
-        emit(seq, st->expected_num_samples, NULL, 0, ud);
+        emit(seq, st->expected_num_samples, NULL, 0, ts, have_ts, ud);
     }
     /* parity slot (present or missing): nothing to emit */
 
     st->slot_kind[idx] = 0;
+    st->slot_timestamp_valid[idx] = 0;
     st->head_idx       = (st->head_idx + 1) % st->window_size;
     st->head_off       = (st->head_off + 1) % st->window_size;
     st->head_seq++;
+}
+
+static void derive_slot_timestamp(FecRxState *st, int target_off) {
+    int target_slot = slot_index(st, target_off);
+    if (st->slot_timestamp_valid[target_slot]) return;
+    if (st->expected_num_samples == 0) return;
+    for (int i = 0; i < st->group_size; i++) {
+        if (i == target_off) continue;
+        int s = slot_index(st, i);
+        if (!st->slot_timestamp_valid[s]) continue;
+        int64_t delta = (int64_t)(target_off - i) * (int64_t)st->expected_num_samples;
+        int64_t ts = (int64_t)st->slot_timestamps[s] + delta;
+        if (ts < 0) ts = 0;
+        st->slot_timestamps[target_slot] = (uint64_t)ts;
+        st->slot_timestamp_valid[target_slot] = 1;
+        return;
+    }
 }
 
 static void try_recover_group(FecRxState *st) {
     /* The window holds N+1 slots: positions 0..N-1 are data, position N
      * is parity. If the parity slot is populated and exactly one data
      * slot is empty, recover it via XOR of all received data + parity. */
+    if (st->payload_size == 0) return;
     int parity_idx_off = st->group_size;
     int parity_slot    = slot_index(st, parity_idx_off);
     if (st->slot_kind[parity_slot] != 2) return;
@@ -164,37 +203,52 @@ static void try_recover_group(FecRxState *st) {
     /* XOR all received data payloads with the parity payload into the
      * missing slot's storage. */
     int      target_idx  = slot_index(st, missing_off);
-    uint8_t *target      = st->payloads + (size_t)target_idx * st->payload_size;
-    uint8_t *parity      = st->payloads + (size_t)parity_slot * st->payload_size;
+    uint8_t *target      = st->payloads + (size_t)target_idx * st->slot_stride;
+    uint8_t *parity      = st->payloads + (size_t)parity_slot * st->slot_stride;
     memcpy(target, parity, st->payload_size);
     for (int i = 0; i < st->group_size; i++) {
         if (i == missing_off) continue;
         int            s   = slot_index(st, i);
-        const uint8_t *src = st->payloads + (size_t)s * st->payload_size;
+        const uint8_t *src = st->payloads + (size_t)s * st->slot_stride;
         for (size_t b = 0; b < st->payload_size; b++) target[b] ^= src[b];
     }
     st->slot_kind[target_idx]    = 3;
     st->slot_samples[target_idx] = st->expected_num_samples;
+    derive_slot_timestamp(st, missing_off);
     st->recovered_count++;
 }
 
-void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_samples, const uint8_t *payload,
-                    size_t payload_len, FecRxEmitCb emit, void *ud) {
+void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_samples, uint64_t timestamp,
+                    int have_timestamp, const uint8_t *payload, size_t payload_len, FecRxEmitCb emit,
+                    void *ud) {
     if (!st->enabled) return;
 
-    /* A short payload cannot fill this slot.  Dropping it makes the slot
-     * count as lost, which is both safe and recoverable by FEC.  Without
-     * this check the memcpy below would read past the caller's buffer for
-     * malformed/truncated UDP packets. */
-    if (payload && payload_len < st->payload_size) return;
+    if (payload) {
+        if (st->payload_size == 0) {
+            if (!st->dynamic_payload || payload_len == 0 || payload_len > st->slot_stride) return;
+            st->payload_size = payload_len;
+        } else if (st->dynamic_payload) {
+            if (payload_len != st->payload_size) return;
+        } else {
+            /* A short payload cannot fill this slot.  Dropping it makes the
+             * slot count as lost, which is both safe and recoverable by FEC. */
+            if (payload_len < st->payload_size) return;
+        }
+    }
 
     if (!st->have_max_seq || seq > st->max_seq_seen) {
         st->max_seq_seen = seq;
         st->have_max_seq = 1;
     }
 
-    if (num_samples > 0 && st->expected_num_samples == 0) {
-        st->expected_num_samples = num_samples;
+    if (num_samples > 0) {
+        if (st->expected_num_samples == 0) {
+            st->expected_num_samples = num_samples;
+        } else if (st->dynamic_payload && num_samples != st->expected_num_samples) {
+            /* FEC sender requires uniform packet sizes; malformed or mixed
+             * streams are dropped rather than corrupting the group. */
+            return;
+        }
     }
 
     if (!st->started) {
@@ -263,9 +317,12 @@ void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_sa
         return;
     }
     if (payload) {
-        memcpy(st->payloads + (size_t)idx * st->payload_size, payload, st->payload_size);
+        if (st->payload_size == 0 || st->payload_size > st->slot_stride) return;
+        memcpy(st->payloads + (size_t)idx * st->slot_stride, payload, st->payload_size);
     }
     st->slot_samples[idx] = num_samples;
+    st->slot_timestamps[idx] = timestamp;
+    st->slot_timestamp_valid[idx] = have_timestamp ? 1 : 0;
     st->slot_kind[idx]    = is_parity ? 2 : 1;
 
     /* Do not flush merely because the parity packet arrived.  On a jittery

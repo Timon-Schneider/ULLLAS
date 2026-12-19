@@ -135,6 +135,70 @@ size_t pcm_pack_interleaved(const int32_t *interleaved, int num_channels, int nu
     return total;
 }
 
+static inline int32_t float_to_s32_top(float f) {
+    if (f > 1.0f) f = 1.0f;
+    if (f < -1.0f) f = -1.0f;
+    return (int32_t)(f * 2147483647.0f);
+}
+
+size_t pcm_pack_float_planar(const float *const *channels, int num_channels, int num_samples, int bit_depth,
+                             uint8_t *out, size_t out_capacity) {
+    if (num_channels < 1 || num_channels > 255 || num_samples < 1) return 0;
+    if (bit_depth != 16 && bit_depth != 24 && bit_depth != 32) return 0;
+    int    bps        = pcm_bytes_per_sample(bit_depth);
+    size_t frame_size = (size_t)bps * (size_t)num_channels;
+    size_t total      = frame_size * (size_t)num_samples;
+    if (out_capacity < total) return 0;
+    switch (bit_depth) {
+    case 16:
+        for (int i = 0; i < num_samples; i++) {
+            uint8_t *fp = out + (size_t)i * frame_size;
+            for (int ch = 0; ch < num_channels; ch++) {
+                pack_s16_le(fp + (size_t)ch * 2, float_to_s32_top(channels[ch][i]));
+            }
+        }
+        break;
+    case 24:
+        for (int i = 0; i < num_samples; i++) {
+            uint8_t *fp = out + (size_t)i * frame_size;
+            for (int ch = 0; ch < num_channels; ch++) {
+                pack_s24_le(fp + (size_t)ch * 3, float_to_s32_top(channels[ch][i]));
+            }
+        }
+        break;
+    default:
+        for (int i = 0; i < num_samples; i++) {
+            uint8_t *fp = out + (size_t)i * frame_size;
+            for (int ch = 0; ch < num_channels; ch++) {
+                pack_s32_le(fp + (size_t)ch * 4, float_to_s32_top(channels[ch][i]));
+            }
+        }
+        break;
+    }
+    return total;
+}
+
+size_t pcm_unpack_interleaved_float(const uint8_t *in, size_t in_len, int num_channels, int bit_depth, float *out,
+                                    int max_samples) {
+    if (num_channels < 1 || num_channels > 255) return 0;
+    if (bit_depth != 16 && bit_depth != 24 && bit_depth != 32) return 0;
+    int    bps        = pcm_bytes_per_sample(bit_depth);
+    size_t frame_size = (size_t)bps * (size_t)num_channels;
+    if (frame_size == 0) return 0;
+    size_t num_samples = in_len / frame_size;
+    if (num_samples == 0) return 0;
+    if (max_samples >= 0 && (int)num_samples > max_samples) num_samples = (size_t)max_samples;
+    size_t n_int = num_samples * (size_t)num_channels;
+    for (size_t k = 0; k < n_int; k++) {
+        int32_t v;
+        if (bit_depth == 16) v = unpack_s16_le(in + k * 2);
+        else if (bit_depth == 24) v = unpack_s24_le(in + k * 3);
+        else v = unpack_s32_le(in + k * 4);
+        out[k] = (float)((double)v / 2147483648.0);
+    }
+    return num_samples;
+}
+
 size_t pcm_unpack_interleaved(const uint8_t *in, size_t in_len, int num_channels, int bit_depth, int32_t *out,
                               int max_samples) {
     if (num_channels < 1 || num_channels > 255) return 0;
