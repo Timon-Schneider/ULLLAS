@@ -78,9 +78,11 @@ static int jack_process_cb(jack_nframes_t nframes, void *arg) {
     return 0;
 }
 
-static int jack_srate_cb(jack_nframes_t nframes, void *arg) {
-    (void)nframes;
-    (void)arg;
+/* The rate is part of the stream format, so a change needs a new stream.  Some
+ * servers also call this with the unchanged rate when the client starts. */
+static int jack_srate_cb(jack_nframes_t rate, void *arg) {
+    AudioBackend *ab = (AudioBackend *)arg;
+    if (ab->sample_rate != 0 && rate != ab->sample_rate) ATOMIC_STORE_INT(&ab->needs_restart, 1);
     return 0;
 }
 
@@ -163,7 +165,7 @@ static int jack_init(AudioBackend *ab, const char *device_name,
     ctx->buffer_size = (int)jack_get_buffer_size(ctx->client);
 
     jack_set_process_callback(ctx->client, jack_process_cb, ctx);
-    jack_set_sample_rate_callback(ctx->client, jack_srate_cb, ctx);
+    jack_set_sample_rate_callback(ctx->client, jack_srate_cb, ab);
     jack_on_shutdown(ctx->client, jack_shutdown_cb, ab);
 
     char port_name[64];

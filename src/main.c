@@ -34,11 +34,24 @@ static BOOL WINAPI   ctrl_handler(DWORD type) {
 static int g_running_load(void) {
     return (int)InterlockedExchangeAdd(&g_running, 0);
 }
+/* Wait on the main thread.  It owns the window the ASIO backend hands to the
+ * driver, so it has to process messages: otherwise the driver's own messages
+ * are never delivered and every program that broadcasts one hangs. */
+static void main_sleep_ms(DWORD ms) {
+    DWORD start = GetTickCount(), waited = 0;
+    while (waited < ms) {
+        MSG msg;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, ms - waited, QS_ALLINPUT);
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        waited = GetTickCount() - start;
+    }
+}
 #else
 #include <unistd.h>
 #include <signal.h>
 #include <time.h>
 #define sleep_ms(ms) usleep((ms) * 1000)
+#define main_sleep_ms(ms) sleep_ms(ms)
 static volatile sig_atomic_t g_running = 1;
 static void sig_handler(int sig) {
     (void)sig;
@@ -88,7 +101,10 @@ static double mono_seconds(void) {
 #define DRIFT_RATIO_TAU_S           0.15
 #define DRIFT_MAX_RATIO_DEV         0.02
 #define DRIFT_RATIO_SLEW_PER_S      0.01
-#define DRIFT_FEED_SNAP             50e-6
+/* Clocks this close count as identical, which keeps a synchronised pair
+ * bit-exact.  Any real error snapped to zero is left to the trim, and that only
+ * reacts once the level is off by a good part of a block. */
+#define DRIFT_FEED_SNAP             5e-6
 #define DRIFT_BUF_DEADBAND_FRAC     0.80
 #define DRIFT_BUF_TOLERANCE_FRAC    0.10
 /* Slow leaky DC-centering loop.  It removes a persistent buffer-centre offset
@@ -274,8 +290,10 @@ typedef struct {
     int      fec_foreign;            /* sender's differing FEC setting + 1 */
     uint64_t last_emitted_timestamp; /* sender frame counter at end of last payload */
     int      have_last_timestamp;
+    uint32_t parity_gap;             /* packets found missing by a parity packet we do not use */
     BurstEst tx_burst;
     int      tx_burst_frames; /* published to the audio callback */
+    uint64_t tx_arrival;      /* time of the last data packet (bits of a double), likewise */
     double   last_arrival;
     double   write_lag;         /* mean of (jitter-free - actual) write position, frames */
     double   write_lag_s;       /* time averaged so far */
@@ -393,39 +411,86 @@ static void rx_reset_trim(ReceiverState *st) {
     st->trim_count = 0;
 }
 
-/* Returns how many frames to skip because the average level is above `want`. */
-static size_t rx_surplus_frames(ReceiverState *st, size_t level, size_t want, size_t nframes) {
+static size_t common_divisor(size_t a, size_t b) {
+    while (b > 0) {
+        size_t rest = a % b;
+        a           = b;
+        b           = rest;
+    }
+    return a;
+}
+
+/* Peak-to-peak movement of the level as the callbacks see it: arrivals of
+ * tx_burst frames against callbacks taking rx_burst leave all but their common
+ * divisor, and within a burst of callbacks the level falls block by block. */
+static size_t rx_level_swing(size_t tx_burst, size_t rx_burst, size_t nframes) {
+    return (tx_burst > 0 ? tx_burst - common_divisor(tx_burst, rx_burst) : 0) +
+           (rx_burst > nframes ? rx_burst - nframes : 0);
+}
+
+/* The level right now that amounts to an average of `want`: the time since the
+ * last arrival tells how far the level has come down from its peak. */
+static size_t rx_level_now(ReceiverState *st, size_t want, size_t tx_burst, size_t nframes, double now) {
+    uint64_t bits = ATOMIC_LOAD_ACQ(&st->tx_arrival);
+    double   arrival;
+    memcpy(&arrival, &bits, sizeof(arrival));
+    size_t step  = common_divisor(tx_burst, nframes);
+    size_t swing = tx_burst - step;
+    double since = fmax(0.0, (now - arrival) * (double)st->sample_rate);
+    size_t down  = since < (double)swing ? (size_t)since / step * step : swing;
+    return want + swing / 2 - down;
+}
+
+/* Returns how many frames to skip because the average level is above `want`.
+ * `step` is the size of the steps in which the level moves. */
+static size_t rx_surplus_frames(ReceiverState *st, size_t level, size_t want, size_t swing, size_t step,
+                                size_t nframes) {
     st->trim_sum += (double)level;
     st->trim_count++;
     if ((double)st->trim_count * (double)nframes < TRIM_WINDOW_S * (double)st->sample_rate) return 0;
 
     double average = st->trim_sum / (double)st->trim_count;
     rx_reset_trim(st);
-    /* Skipping is audible, so tolerate less than one block (or 2 ms with tiny
-     * blocks); the level moves in whole packets anyway.  Drift compensation
-     * removes a surplus inaudibly and only needs help with a large one. */
+    /* Skipping is audible, so tolerate less than one step (or 2 ms with tiny
+     * blocks).  Drift compensation removes a surplus inaudibly and only needs
+     * help with a large one. */
     size_t limit = (size_t)st->sample_rate / 500u;
-    if (limit < nframes) limit = nframes;
+    if (limit < step) limit = step;
     if (st->drift_comp_enabled) limit *= 2;
-    return average >= (double)(want + limit) ? (size_t)(average - (double)want) : 0;
+    if (average < (double)(want + limit)) return 0;
+
+    /* The surplus may be gone again by now: never cut into the cushion. */
+    size_t surplus = (size_t)(average - (double)want);
+    size_t trough  = want - swing / 2;
+    size_t above   = level > trough ? level - trough : 0;
+    if (surplus > above) surplus = above;
+    return 2 * surplus >= limit ? surplus : 0;
 }
 
-/* Read n <= src_buf_frames interleaved frames; with skip > 0, cross-fade from
- * the current position to the audio `skip` frames later. */
-static size_t rx_read_ring(ReceiverState *st, int32_t *dst, size_t n, size_t skip) {
-    if (skip > 0 && skip < n) skip = n;
-    int    fade = skip > 0 && n + skip <= rb_available_read_frames(&st->rb);
-    size_t got  = rb_read_interleaved(&st->rb, dst, n);
-    if (!fade) return got;
+/* Read n <= src_buf_frames interleaved frames; with *skip > 0, cross-fade from
+ * the current position to the audio *skip frames later.  *skip is cleared if
+ * there is not enough audio for that. */
+static size_t rx_read_ring(ReceiverState *st, int32_t *dst, size_t n, size_t *skip) {
+    if (*skip > 0 && n + *skip > rb_available_read_frames(&st->rb)) *skip = 0;
+    if (*skip == 0) return rb_read_interleaved(&st->rb, dst, n);
 
-    int32_t *later = st->fade_buf + st->src_buf_frames * (size_t)st->channels;
-    rb_skip(&st->rb, skip - n);
-    rb_read_interleaved(&st->rb, later, n);
+    const int32_t *current = st->fade_buf, *later;
+    if (*skip < n) { /* both parts overlap */
+        rb_read_interleaved(&st->rb, st->fade_buf, n + *skip);
+        later = st->fade_buf + *skip * (size_t)st->channels;
+    } else {
+        int32_t *second = st->fade_buf + st->src_buf_frames * (size_t)st->channels;
+        rb_read_interleaved(&st->rb, st->fade_buf, n);
+        rb_skip(&st->rb, *skip - n);
+        rb_read_interleaved(&st->rb, second, n);
+        later = second;
+    }
+    /* dst may be fade_buf itself: `later` is always ahead of what is written. */
     for (size_t i = 0; i < n; i++) {
         double g = (double)(i + 1) / (double)(n + 1);
         for (int ch = 0; ch < st->channels; ch++) {
             size_t k = i * (size_t)st->channels + (size_t)ch;
-            dst[k]   = (int32_t)((double)dst[k] + g * ((double)later[k] - (double)dst[k]));
+            dst[k]   = (int32_t)((double)current[k] + g * ((double)later[k] - (double)current[k]));
         }
     }
     return n;
@@ -456,9 +521,9 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
      * Up to the configured jitter target the cushion absorbs it. */
     size_t tx_burst = (size_t)ATOMIC_LOAD_INT(&st->tx_burst_frames);
     size_t rx_burst = burst_add(&st->rx_burst, (uint32_t)nframes, now, (double)st->sample_rate);
+    size_t rx_extra      = rx_burst > (size_t)nframes ? rx_burst - (size_t)nframes : 0;
     size_t target_frames = (size_t)st->jitter_target_frames;
-    size_t sawtooth      = (tx_burst > (size_t)nframes ? tx_burst - (size_t)nframes : 0) +
-                      (rx_burst > (size_t)nframes ? rx_burst - (size_t)nframes : 0);
+    size_t sawtooth      = (tx_burst > (size_t)nframes ? tx_burst - (size_t)nframes : 0) + rx_extra;
     /* Average level before this callback takes its block.  Aiming at the
      * pre-consume level keeps the retained delay at exactly the jitter target
      * instead of an accidental extra packet.  With a sawtooth larger than the
@@ -507,9 +572,17 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
          * configured jitter target, regardless of drift mode. */
         size_t start_frames = want_level + sawtooth / 2; /* the peak right after an arrival */
         if (avail >= start_frames) {
-            /* After a stall, everything that was held up arrives at once.
-             * Nothing is playing yet, so drop the surplus right here. */
-            if (avail >= start_frames + (size_t)nframes) avail -= rb_skip(&st->rb, avail - start_frames);
+            /* Nothing is playing yet, so drop any surplus right here: later it
+             * takes an audible skip or many seconds of drift trim.  A whole
+             * block too much is a backlog (after a stall, everything held up
+             * arrives at once); less is left over when the sender's blocks do
+             * not match ours. */
+            size_t keep = start_frames;
+            if (avail < start_frames + (size_t)nframes) {
+                keep = avail;
+                if (rx_extra == 0 && tx_burst > 0) keep = rx_level_now(st, want_level, tx_burst, (size_t)nframes, now);
+            }
+            if (avail > keep) avail -= rb_skip(&st->rb, avail - keep);
             rx_reset_trim(st);
             ATOMIC_STORE_INT(&st->started, 1);
         } else {
@@ -521,7 +594,9 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
     }
 
     size_t fifo = st->drift_comp_enabled ? drift_src_avail(&st->src) : 0;
-    size_t skip = rx_surplus_frames(st, avail + fifo, want_level, (size_t)nframes);
+    size_t skip = rx_surplus_frames(st, avail + fifo, want_level,
+                                    rx_level_swing(tx_burst, rx_burst, (size_t)nframes),
+                                    tx_burst < (size_t)nframes ? tx_burst : (size_t)nframes, (size_t)nframes);
 
     if (st->drift_comp_enabled) {
         {
@@ -547,7 +622,7 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
                 double late  = rate_position(&st->rx_rate, now, sample_rate) - (double)st->audio_frames;
                 double write = st->tx_clock.pos + (now - st->tx_clock.t) * sample_rate * st->tx_clock.rate;
                 double read  = (double)st->rb.read_frames - (double)fifo;
-                double level = write - late - read + 0.5 * (double)(rx_burst - (size_t)nframes);
+                double level = write - late - read + 0.5 * (double)rx_extra;
                 /* Never trust it beyond what the packet grid can explain. */
                 double range = (double)(tx_burst + rx_burst);
                 phase_free   = fabs(level - buffered) <= range;
@@ -669,9 +744,9 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
         if (needed > st->src_buf_frames) needed = st->src_buf_frames;
         if (needed > avail) needed = avail;
         if (needed > 0) {
-            size_t read = rx_read_ring(st, st->src_buf, needed, skip);
+            size_t read = rx_read_ring(st, st->src_buf, needed, &skip);
             drift_src_push(&st->src, st->src_buf, read);
-            if (skip > 0) st->buf_smooth -= (double)skip;
+            st->buf_smooth -= (double)skip;
         }
 
         size_t produced = 0;
@@ -694,7 +769,7 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
 
     size_t read;
     if (skip > 0) {
-        read = rx_read_ring(st, st->fade_buf, (size_t)nframes, skip);
+        read = rx_read_ring(st, st->fade_buf, (size_t)nframes, &skip);
         for (size_t i = 0; i < read; i++) {
             for (int ch = 0; ch < st->channels; ch++) {
                 outputs[ch][i] = st->fade_buf[i * (size_t)st->channels + (size_t)ch];
@@ -745,6 +820,7 @@ static size_t expected_payload_bytes(int channels, int bit_depth, int num_sample
 static void rx_reset_stream(ReceiverState *st) {
     st->have_last_timestamp    = 0;
     st->last_emitted_timestamp = 0;
+    st->parity_gap             = 0;
     st->write_lag              = 0.0;
     st->write_lag_s            = 0.0;
     memset(&st->tx_burst, 0, sizeof(st->tx_burst));
@@ -880,6 +956,9 @@ static void rx_handle_packet(ReceiverState *st, const PcmHeader *hdr, const uint
 
     if (seq != RX_SEQ_LATE && !parity) {
         uint32_t burst = burst_add(&st->tx_burst, hdr->num_samples, now, (double)st->sample_rate);
+        uint64_t arrival;
+        memcpy(&arrival, &now, sizeof(arrival));
+        ATOMIC_STORE_REL(&st->tx_arrival, arrival);
         ATOMIC_STORE_INT(&st->tx_burst_frames, (int)burst);
         if (st->drift_comp_enabled) {
             /* End of packet: the last (least delayed) packet of a block then
@@ -907,7 +986,12 @@ static void rx_handle_packet(ReceiverState *st, const PcmHeader *hdr, const uint
     /* Without FEC, gaps are concealed immediately and late packets are
      * dropped.  There is deliberately no reorder hold buffer because any
      * wait for a missing packet adds latency to the live audio path. */
-    if (parity || seq == RX_SEQ_LATE) return;
+    if (seq == RX_SEQ_LATE) return;
+    /* Parity we cannot use still reveals that packets before it were lost;
+     * the next data packet tells how much audio that was. */
+    missing += st->parity_gap;
+    st->parity_gap = parity ? missing : 0;
+    if (parity) return;
     if (missing > 0) {
         uint64_t frames = rx_gap_frames(st, missing, hdr->num_samples, hdr->timestamp);
         uint64_t lost   = (frames + hdr->num_samples - 1u) / hdr->num_samples;
@@ -1050,7 +1134,7 @@ static int run_sender(Config *cfg) {
     time_t   suite_start_time   = last_status_time;
     (void)suite_start_time;
     while (app_should_run() && !ATOMIC_LOAD_INT(&st.audio->needs_restart)) {
-        sleep_ms(200);
+        main_sleep_ms(200);
         time_t now = time(NULL);
         if (now - last_status_time < STATUS_INTERVAL_S) continue;
         last_status_time      = now;
@@ -1290,10 +1374,11 @@ static int run_receiver(Config *cfg) {
     time_t last_status      = time(NULL);
     time_t suite_start_time = last_status;
     int    fec_noted        = 0;
+    uint64_t format_noted   = 0;
     (void)suite_start_time;
     st.buf_min = (size_t)-1;
     while (app_should_run() && !ATOMIC_LOAD_INT(&st.audio->needs_restart) && !ATOMIC_LOAD_INT(&st.net_failed)) {
-        sleep_ms(100);
+        main_sleep_ms(100);
 
         int foreign = ATOMIC_LOAD_INT(&st.fec_foreign);
         if (foreign && foreign != fec_noted) {
@@ -1301,6 +1386,16 @@ static int run_receiver(Config *cfg) {
                     foreign - 1, cfg->fec_group_size);
         }
         fec_noted = foreign;
+
+        uint64_t format = ATOMIC_LOAD_ACQ(&st.rx.foreign_format);
+        if (format != format_noted) {
+            fprintf(stderr,
+                    "Note: ignoring a stream with %u ch @ %u Hz, %u-bit; this receiver is set to %d ch @ %d Hz, "
+                    "%d-bit. Both ends must match.\n",
+                    (unsigned)(format >> 8 & 0xFF), (unsigned)(format >> 16), (unsigned)(format & 0xFF), st.channels,
+                    st.sample_rate, st.bit_depth);
+        }
+        format_noted = format;
 
         time_t now = time(NULL);
         if (now - last_status >= STATUS_INTERVAL_S) {
@@ -1450,7 +1545,7 @@ int main(int argc, char **argv) {
         if (rc == RUN_RESTART) recovering = 1;
         else if (rc == 0 || !recovering) break;
         fprintf(stderr, "Audio device or network was reset - reinitialising...\n");
-        for (int i = 0; i < 10 && app_should_run(); i++) sleep_ms(100);
+        for (int i = 0; i < 10 && app_should_run(); i++) main_sleep_ms(100);
         if (!app_should_run()) {
             rc = 0;
             break;

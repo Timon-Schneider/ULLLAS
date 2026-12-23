@@ -1,4 +1,5 @@
 #include "coreaudio_backend.h"
+#include "atomics.h"
 #include "sample_conv.h"
 
 #ifdef HAS_COREAUDIO
@@ -268,6 +269,25 @@ static AudioDeviceID find_device_by_name(const char *name, bool prefer_input) {
     return found;
 }
 
+static const AudioObjectPropertyAddress alive_prop = {
+    kAudioDevicePropertyDeviceIsAlive,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+};
+
+/* The device was unplugged: let the main loop rebuild the stream. */
+static OSStatus device_alive_proc(AudioObjectID device, UInt32 num_addresses,
+                                  const AudioObjectPropertyAddress *addresses, void *arg) {
+    (void)num_addresses;
+    (void)addresses;
+    UInt32 alive = 0;
+    UInt32 size  = sizeof(alive);
+    if (AudioObjectGetPropertyData(device, &alive_prop, 0, NULL, &size, &alive) != noErr || !alive) {
+        ATOMIC_STORE_INT(&((AudioBackend *)arg)->needs_restart, 1);
+    }
+    return noErr;
+}
+
 static int coreaudio_init(AudioBackend *ab, const char *device_name,
                            unsigned int sample_rate, int num_in_ch, int num_out_ch,
                            const int *in_channel_map, const int *out_channel_map,
@@ -356,6 +376,20 @@ static int coreaudio_init(AudioBackend *ab, const char *device_name,
     bool is_input  = (num_in_ch > 0);
     bool is_output = (num_out_ch > 0);
 
+    /* Once the requested device has been in use, wait for it to come back
+     * instead of switching to another microphone or loudspeaker. */
+    static bool named_device_used = false;
+    if (device_name && device_name[0]) {
+        if (find_device_by_name(device_name, is_input) != 0) {
+            named_device_used = true;
+        } else if (named_device_used) {
+            fprintf(stderr, "CoreAudio: Device '%s' is gone\n", device_name);
+            AudioComponentInstanceDispose(ctx->unit);
+            delete ctx; ab->ctx = NULL;
+            return -1;
+        }
+    }
+
     // Set the device BEFORE enabling IO.
     // CRITICAL: For input-only, disable output bus 0 FIRST, then set device.
     if (is_input && !is_output) {
@@ -397,6 +431,22 @@ static int coreaudio_init(AudioBackend *ab, const char *device_name,
                                   &ctx->device_id, sizeof(ctx->device_id));
         } else {
             fprintf(stderr, "CoreAudio: Device '%s' not found, using default\n", device_name);
+        }
+    }
+
+    if (is_input && ctx->device_id != 0) {
+        /* The unit converts the rate for playback, but not for capture. Report
+         * what the device really runs at instead of streaming with a wrong
+         * rate in every header. */
+        AudioObjectPropertyAddress rate_prop = {
+            kAudioDevicePropertyNominalSampleRate,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        Float64 rate = 0.0;
+        UInt32  sz   = sizeof(rate);
+        if (AudioObjectGetPropertyData(ctx->device_id, &rate_prop, 0, NULL, &sz, &rate) == noErr && rate >= 1.0) {
+            sample_rate = (unsigned int)(rate + 0.5);
         }
     }
 
@@ -589,6 +639,7 @@ static int coreaudio_start(AudioBackend *ab) {
     }
     ctx->active = true;
     ab->is_active = 1;
+    AudioObjectAddPropertyListener(ctx->device_id, &alive_prop, device_alive_proc, ab);
     return 0;
 }
 
@@ -596,6 +647,7 @@ static int coreaudio_stop(AudioBackend *ab) {
     CoreAudioContext *ctx = (CoreAudioContext *)ab->ctx;
     if (!ctx) return -1;
 
+    AudioObjectRemovePropertyListener(ctx->device_id, &alive_prop, device_alive_proc, ab);
     AudioOutputUnitStop(ctx->unit);
     ctx->active = false;
     ab->is_active = 0;

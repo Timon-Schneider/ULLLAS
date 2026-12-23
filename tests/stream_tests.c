@@ -57,6 +57,7 @@ typedef struct {
     double stray_at;                  /* one packet from the future ... */
     int    stray_ahead;               /* ... this many packets ahead */
     double rival_from;                /* second sender on the same port */
+    double phase;                     /* shifts the callbacks against the packets, s */
     double seconds;
 } Sim;
 
@@ -245,7 +246,7 @@ static void simulate(Result *r, const Sim *s) {
     int     stray = 0;
     long    rival = 0;
     for (long cb = 0;; cb++) {
-        double at = 0.0007 + (double)(cb / burst) * burst * s->rx_block / SR + (double)(cb % burst) * 20e-6;
+        double at = 0.0007 + s->phase + (double)(cb / burst) * burst * s->rx_block / SR + (double)(cb % burst) * 20e-6;
         if (at >= s->seconds) break;
         while (next.at <= at) {
             rx_packet(&r->st, next.seq, next.ts, next.frames, next.parity, s->tx_fec, next.data,
@@ -436,6 +437,54 @@ static void test_block_size_mismatch_and_bursts(void) {
     }
 }
 
+/* What does not fit the receiver's block size must not stay in the buffer: up
+ * to one (large) block used to be kept as extra latency. */
+static void test_unequal_blocks_start_at_target(void) {
+    static const struct {
+        int tx, rx, jitter;
+    } c[] = {{128, 480, 1}, {480, 2048, 3}, {240, 128, 2}, {192, 128, 1}, {512, 256, 2}};
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        for (int k = 0; k < 8; k++) {
+            Result *r = run((Sim){.tx_block = c[i].tx, .rx_block = c[i].rx, .jitter = c[i].jitter, .drift_comp = k & 1,
+                                  .phase = (k / 2) * 0.0009, .seconds = 10});
+            CHECK(r->latency_max <= NOMINAL(c[i].rx, c[i].jitter) - c[i].rx + c[i].tx + 8);
+            CHECK(r->st.underruns == 0);
+        }
+    }
+}
+
+/* A surplus is only cut while it is there, and never deeper than it is. */
+static void test_surplus_trim(void) {
+    Sim            s  = {.tx_block = 128, .rx_block = 128, .jitter = 4};
+    ReceiverState *st = &g_r.st;
+    rx_open(&g_r, &s);
+    size_t skip = 0;
+    for (int i = 0; i < 375; i++) skip += rx_surplus_frames(st, 640 + 512, 640, 0, 128, 128);
+    CHECK(skip == 512);
+    skip = 0;
+    for (int i = 0; i < 375; i++) skip += rx_surplus_frames(st, i < 370 ? 640 + 512 : 640, 640, 0, 128, 128);
+    CHECK(skip == 0);
+
+    /* The cross-fade ends exactly where playback continues, also if the two
+     * parts overlap (skip < block); without enough audio nothing is skipped. */
+    static int32_t ramp[2 * 1000], out[2 * 100];
+    for (int i = 0; i < 2000; i++) ramp[i] = (i / 2) * 1000;
+    rb_write_interleaved(&st->rb, ramp, 1000);
+    static const struct {
+        size_t skip, done;
+        int    next;
+    } step[] = {{40, 40, 140}, {150, 150, 390}, {0, 0, 490}, {5000, 0, 590}};
+    for (size_t i = 0; i < sizeof(step) / sizeof(step[0]); i++) {
+        int first = i ? step[i - 1].next : 0;
+        skip      = step[i].skip;
+        CHECK(rx_read_ring(st, out, 100, &skip) == 100 && skip == step[i].done);
+        CHECK(out[0] >= first * 1000 && out[0] <= (first + 2) * 1000);
+        CHECK(out[198] <= (step[i].next - 1) * 1000 && out[198] >= (step[i].next - 3) * 1000);
+        CHECK(rb_available_read_frames(&st->rb) == (size_t)(1000 - step[i].next));
+    }
+    rx_close(&g_r);
+}
+
 /* The latency must be held, not just the average fill level. */
 static void test_drift_compensation(void) {
     static const double ppm[] = {0, 80, -80, 1500, -1500};
@@ -446,6 +495,15 @@ static void test_drift_compensation(void) {
         CHECK(r->jumps == 0);
         CHECK(r->latency_max - r->latency_mean < 24.0);
         CHECK(fabs(r->ratio_max_ppm - fabs(ppm[i])) < 60.0);
+    }
+    /* Typical crystals are only some 10 ppm apart.  That must not shift the
+     * level: it used to settle a tenth of a block too high. */
+    double exact = 0.0;
+    for (int ppm = 0; ppm <= 40; ppm += 20) {
+        Result *r = run((Sim){.tx_block = 512, .rx_block = 512, .jitter = 1, .drift_comp = 1, .tx_ppm = ppm,
+                              .net_jitter = 30e-6, .seconds = 60});
+        if (ppm == 0) exact = r->latency_mean;
+        CHECK(fabs(r->latency_mean - exact) < 5.0);
     }
     /* Wi-Fi-like jitter: the sender clock must still be measurable. */
     Result *r = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 4, .drift_comp = 1, .tx_ppm = 300,
@@ -494,6 +552,12 @@ static void test_fec(void) {
         CHECK(r->st.underruns == 0 && r->st.total_packets_lost == 0);
         CHECK(r->latency_max <= NOMINAL(128, mode[1] ? mode[1] + 1 : 2));
     }
+    /* A packet lost right before an unused parity packet has to be concealed
+     * like any other, or each one costs a packet of the jitter buffer. */
+    double intact = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 3, .tx_fec = 4, .seconds = 5})->latency_mean;
+    Result *r     = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 3, .tx_fec = 4, .loss = 0.01, .seconds = 60});
+    CHECK(r->st.total_packets_lost > 100 && r->st.underruns == 0);
+    CHECK(fabs(r->latency_end - intact) < 1.0);
 }
 
 /* A device may deliver more frames than one nominal block (CoreAudio). */
@@ -583,6 +647,14 @@ static void test_sender_packets(void) {
     }
     CHECK(got == total);
     udp_sender_destroy(&tx);
+
+    /* A stream in another format is not played, but it is reported. */
+    CHECK(rx.foreign_format == 0);
+    CHECK(udp_sender_init(&tx, "127.0.0.1", port, "0.0.0.0", false, 44100, 2, 16, 128, 0) == 0);
+    udp_sender_send_planar(&tx, in, 2, 128);
+    CHECK(udp_receiver_recv(&rx, &h, &payload, &len) == 0);
+    CHECK(rx.foreign_format == ((uint64_t)44100 << 16 | 2u << 8 | 16u));
+    udp_sender_destroy(&tx);
     udp_receiver_destroy(&rx);
 }
 
@@ -604,6 +676,31 @@ static void test_multicast_rejoin(void) {
     udp_receiver_destroy(&rx);
 }
 
+#ifdef _WIN32
+static HWND g_window;
+static LRESULT g_answered;
+static void broadcast_thread(void *arg) {
+    DWORD_PTR result;
+    (void)arg;
+    g_answered = SendMessageTimeoutA(g_window, WM_NULL, 0, 0, SMTO_NORMAL, 2000, &result);
+}
+
+/* The main thread owns the window given to the ASIO driver.  If it does not
+ * answer messages, every program broadcasting one hangs. */
+static void test_main_thread_answers_messages(void) {
+    RtThread t;
+    g_window = CreateWindowA("STATIC", "ULLLAS test", WS_POPUP, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
+    CHECK(g_window != NULL);
+    CHECK(rt_thread_start(&t, broadcast_thread, NULL) == 0);
+    DWORD start = GetTickCount();
+    main_sleep_ms(300);
+    CHECK(GetTickCount() - start >= 250); /* a message must not cut the wait short */
+    rt_thread_join(&t);
+    CHECK(g_answered != 0);
+    DestroyWindow(g_window);
+}
+#endif
+
 int main(void) {
     test_clean_stream();
     test_outage_keeps_latency();
@@ -614,11 +711,16 @@ int main(void) {
     test_second_sender_is_ignored();
     test_sender_restart();
     test_block_size_mismatch_and_bursts();
+    test_unequal_blocks_start_at_target();
+    test_surplus_trim();
     test_drift_compensation();
     test_fec();
     test_oversized_callback();
     test_sender_packets();
     test_multicast_rejoin();
+#ifdef _WIN32
+    test_main_thread_answers_messages();
+#endif
     printf("stream tests: %d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

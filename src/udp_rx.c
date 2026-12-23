@@ -1,5 +1,6 @@
 #include "network.h"
 #include "pcm_proto.h"
+#include "atomics.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -203,16 +204,16 @@ int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_p
         return 0;
     }
 
-    if ((int)hdr.channels != rx->channels) {
-        /* Don't fprintf from this hot path. The status loop reports
-         * any large discrepancy through the loss counters instead. */
-        return 0;
-    }
     /* Reject packets whose format differs from the receiver configuration.
      * Decoding with the configured sample rate / bit depth would silently
-     * misinterpret the payload (or mis-time it) instead of failing cleanly. */
-    if ((int)hdr.sample_rate != rx->sample_rate) return 0;
-    if ((int)hdr.bit_depth != rx->bit_depth) return 0;
+     * misinterpret the payload (or mis-time it) instead of failing cleanly.
+     * Don't fprintf from this hot path, the status loop tells the user. */
+    if ((int)hdr.channels != rx->channels || (int)hdr.sample_rate != rx->sample_rate ||
+        (int)hdr.bit_depth != rx->bit_depth) {
+        ATOMIC_STORE_REL(&rx->foreign_format,
+                         (uint64_t)hdr.sample_rate << 16 | (uint64_t)hdr.channels << 8 | hdr.bit_depth);
+        return 0;
+    }
 
     /* Reject malformed/truncated packets before they reach the DSP path.
      * Without this a forged header can announce a huge sample count and

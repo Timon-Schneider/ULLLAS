@@ -79,6 +79,10 @@ typedef struct {
 
     struct ip_mreq mreq; /* multicast membership; group 0.0.0.0 = none */
 
+    /* Format of the last stream packet ignored because it differs from ours:
+     * rate << 16 | channels << 8 | bits, 0 = none. Read by the status thread. */
+    uint64_t foreign_format;
+
     bool running;
 } UdpReceiver;
 

@@ -315,7 +315,7 @@ static int asio_init(AudioBackend *ab, const char *device_name,
         return -1;
     }
 
-    long totalIn, totalOut;
+    long totalIn = 0, totalOut = 0;
     ASIOGetChannels(&totalIn, &totalOut);
     ctx->totalInputs  = totalIn;
     ctx->totalOutputs = totalOut;
