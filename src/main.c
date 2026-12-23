@@ -146,6 +146,9 @@ static double mono_seconds(void) {
  * that could use the extra cushion: how much to buffer is decided by --jitter,
  * not by the program. */
 #define TRIM_WINDOW_S 1.0
+/* Twice the surplus that is skipped anyway (our device dropped out for a moment)
+ * is clear a little sooner.  Not at once: it often bridges the next dropout. */
+#define TRIM_BACKLOG_S 0.7
 
 /* run_sender()/run_receiver(): the stream must be rebuilt. */
 #define RUN_RESTART 1
@@ -317,6 +320,7 @@ typedef struct {
     } tx_clock;                  /* audio callback's copy, see tx_clock_publish() */
     RateEstimator   rx_rate;     /* audio callback */
     uint64_t        audio_frames;
+    double          drift_level; /* total buffered audio as seen by the last control step */
     double          buf_smooth;
     double          feed_smooth;
     double          drift_center_i;
@@ -341,6 +345,7 @@ typedef struct {
     uint64_t fec_parity_rx;
     int      underruns;
     uint64_t src_starved;
+    uint64_t total_skipped; /* surplus frames dropped, for the test telemetry */
     int32_t  peak_level;
 
     double buf_display;
@@ -441,22 +446,29 @@ static size_t rx_level_now(ReceiverState *st, size_t want, size_t tx_burst, size
     return want + swing / 2 - down;
 }
 
-/* Returns how many frames to skip because the average level is above `want`.
- * `step` is the size of the steps in which the level moves. */
-static size_t rx_surplus_frames(ReceiverState *st, size_t level, size_t want, size_t swing, size_t step,
+/* A surplus of this size is skipped.  Skipping is audible, so tolerate less than
+ * one step in which the level moves (or 2 ms with tiny blocks).  Drift
+ * compensation removes a surplus inaudibly and only needs help with a large
+ * one; beyond some 5 ms more it would have to bend the pitch too far. */
+static size_t rx_trim_limit(const ReceiverState *st, size_t step) {
+    size_t limit = (size_t)st->sample_rate / 500u;
+    if (limit < step) limit = step;
+    size_t more = (size_t)st->sample_rate / 187u; /* 256 frames at 48 kHz */
+    if (more > limit) more = limit;
+    return st->drift_comp_enabled ? limit + more : limit;
+}
+
+/* Returns how many frames to skip because the average level is at least `limit`
+ * above `want`. */
+static size_t rx_surplus_frames(ReceiverState *st, size_t level, size_t want, size_t swing, size_t limit,
                                 size_t nframes) {
     st->trim_sum += (double)level;
     st->trim_count++;
-    if ((double)st->trim_count * (double)nframes < TRIM_WINDOW_S * (double)st->sample_rate) return 0;
-
     double average = st->trim_sum / (double)st->trim_count;
+    double seconds = (double)st->trim_count * (double)nframes / (double)st->sample_rate;
+    int    backlog = seconds >= TRIM_BACKLOG_S && average >= (double)(want + 2 * limit);
+    if (seconds < TRIM_WINDOW_S && !backlog) return 0;
     rx_reset_trim(st);
-    /* Skipping is audible, so tolerate less than one step (or 2 ms with tiny
-     * blocks).  Drift compensation removes a surplus inaudibly and only needs
-     * help with a large one. */
-    size_t limit = (size_t)st->sample_rate / 500u;
-    if (limit < step) limit = step;
-    if (st->drift_comp_enabled) limit *= 2;
     if (average < (double)(want + limit)) return 0;
 
     /* The surplus may be gone again by now: never cut into the cushion. */
@@ -549,12 +561,13 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
                 "{\"t\":%.6f,\"abs\":%.6f,\"frame\":%llu,\"nframes\":%d,\"avail\":%zu,\"fifo\":%zu,"
                 "\"total\":%zu,\"target\":%d,\"started\":%d,\"drift\":%d,\"ratio\":%.9f,"
                 "\"tx_rate\":%.9f,\"rx_rate\":%.9f,\"tx_unc\":%.3f,\"rx_unc\":%.3f,"
-                "\"underruns\":%d,\"src_starved\":%llu,\"tx_burst\":%u,\"rx_burst\":%u}\n",
+                "\"underruns\":%d,\"src_starved\":%llu,\"tx_burst\":%u,\"rx_burst\":%u,\"skipped\":%llu}\n",
                 now - st->telemetry_start, now, (unsigned long long)st->telemetry_frames, nframes,
                 avail, tel_fifo, avail + tel_fifo, st->jitter_target_frames, st->started,
                 st->drift_comp_enabled, st->src_ratio, st->tx_rate.rate, st->rx_rate.rate,
                 st->tx_rate.slope_unc_ppm, st->rx_rate.slope_unc_ppm,
-                st->underruns, (unsigned long long)st->src_starved, (unsigned)tx_burst, (unsigned)rx_burst);
+                st->underruns, (unsigned long long)st->src_starved, (unsigned)tx_burst, (unsigned)rx_burst,
+                (unsigned long long)st->total_skipped);
         st->telemetry_lines++;
     }
     st->telemetry_frames += (uint64_t)nframes;
@@ -582,7 +595,11 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
                 keep = avail;
                 if (rx_extra == 0 && tx_burst > 0) keep = rx_level_now(st, want_level, tx_burst, (size_t)nframes, now);
             }
-            if (avail > keep) avail -= rb_skip(&st->rb, avail - keep);
+            if (avail > keep) {
+                size_t dropped = rb_skip(&st->rb, avail - keep);
+                avail -= dropped;
+                st->total_skipped += dropped;
+            }
             rx_reset_trim(st);
             ATOMIC_STORE_INT(&st->started, 1);
         } else {
@@ -594,9 +611,9 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
     }
 
     size_t fifo = st->drift_comp_enabled ? drift_src_avail(&st->src) : 0;
+    size_t trim_limit = rx_trim_limit(st, tx_burst < (size_t)nframes ? tx_burst : (size_t)nframes);
     size_t skip = rx_surplus_frames(st, avail + fifo, want_level,
-                                    rx_level_swing(tx_burst, rx_burst, (size_t)nframes),
-                                    tx_burst < (size_t)nframes ? tx_burst : (size_t)nframes, (size_t)nframes);
+                                    rx_level_swing(tx_burst, rx_burst, (size_t)nframes), trim_limit, (size_t)nframes);
 
     if (st->drift_comp_enabled) {
         {
@@ -634,6 +651,8 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
                 st->buf_smooth      = phase_free ? buffered : buffered - 0.5 * (double)sawtooth;
                 st->drift_ctrl_init = 1;
             }
+
+            st->drift_level = buffered;
 
             /* Time-based low-pass on the total buffered audio.  Its time
              * constant is independent of sample rate and buffer size. */
@@ -688,10 +707,13 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
                 if (pterm > DRIFT_P_MAX) pterm = DRIFT_P_MAX;
             } else {
                 /* Drain gently, and firmly once the excess is more than the
-                 * packet sawtooth can explain. */
+                 * packet sawtooth can explain.  From the trim limit on it is
+                 * about to be skipped: bending the pitch further for that
+                 * moment would be audible and gain nothing. */
+                double firm = fmax(raw_err, -(double)trim_limit) + DRIFT_BUF_DEADBAND_FRAC * block;
                 pterm = kp * (raw_err + DRIFT_BUF_TOLERANCE_FRAC * block);
                 if (pterm < -DRIFT_P_MAX) pterm = -DRIFT_P_MAX;
-                pterm = fmin(fmin(pterm, kp * (raw_err + DRIFT_BUF_DEADBAND_FRAC * block)), 0.0);
+                pterm = fmin(fmin(pterm, kp * firm), 0.0);
             }
 
             /* Slow leaky integral removes a DC centre offset left inside the
@@ -746,7 +768,9 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
         if (needed > 0) {
             size_t read = rx_read_ring(st, st->src_buf, needed, &skip);
             drift_src_push(&st->src, st->src_buf, read);
-            st->buf_smooth -= (double)skip;
+            /* The smoothed level lags behind the surplus that is gone now. */
+            if (skip > 0) st->buf_smooth = st->drift_level - (double)skip;
+            st->total_skipped += skip;
         }
 
         size_t produced = 0;
@@ -770,6 +794,7 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
     size_t read;
     if (skip > 0) {
         read = rx_read_ring(st, st->fade_buf, (size_t)nframes, &skip);
+        st->total_skipped += skip;
         for (size_t i = 0; i < read; i++) {
             for (int ch = 0; ch < st->channels; ch++) {
                 outputs[ch][i] = st->fade_buf[i * (size_t)st->channels + (size_t)ch];

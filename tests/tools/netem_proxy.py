@@ -142,6 +142,7 @@ class Stats:
         self.queued = 0
         self.max_queue = 0
         self.max_delay_ms = 0.0
+        self.max_stall_ms = 0.0  # longest time this process did not get to run
         self.sum_delay_ms = 0.0
         self.dropped_seq_sample: list[int] = []
         self.blackout_events = 0
@@ -339,6 +340,7 @@ class Emulator:
         self.start = time.perf_counter()
         deadline = self.start + duration if duration > 0 else None
         last_status = 0.0
+        expected = self.start
 
         print(json.dumps({"event": "start", "listen": self.listen_addr,
                           "forward": self.forward_addr, "profile": self.args.profile,
@@ -348,6 +350,8 @@ class Emulator:
             while True:
                 now = time.perf_counter()
                 t = now - self.start
+                if self.stats.received:
+                    self.stats.max_stall_ms = max(self.stats.max_stall_ms, (now - expected) * 1000.0)
                 if deadline is not None and now >= deadline:
                     break
                 if self.args.kill_after and t >= self.args.kill_after:
@@ -362,6 +366,7 @@ class Emulator:
                 timeout = 0.002
                 if self.queue:
                     timeout = min(timeout, max(0.0, self.queue[0][0] - t))
+                expected = time.perf_counter() + timeout
                 try:
                     readable, _, _ = select.select([self.sock], [], [], timeout)
                 except (OSError, ValueError):

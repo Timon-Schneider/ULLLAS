@@ -1187,6 +1187,45 @@ static void test_rate_estimator(void) {
     CHECK(e.valid && fabs(e.rate - true_rate) < 20e-6);
 }
 
+/* Feeds 128-frame blocks for `seconds` at `ppm`; returns the largest error of an
+ * estimate that claims to be good. */
+static double rate_feed(RateEstimator *e, double *t, uint64_t *f, double seconds, double ppm) {
+    double worst = 0.0;
+    for (int k = 0; k < (int)(seconds * 375.0); k++) {
+        *t += 128.0 / (48000.0 * (1.0 + ppm * 1e-6));
+        *f += 128;
+        rate_add(e, *f, *t + 100e-6 * -log((double)(rnd() >> 8) / 16777216.0 + 1e-9), 48000.0);
+        if (e->valid && e->slope_unc_ppm < 60.0) worst = fmax(worst, fabs((e->rate - 1.0) * 1e6 - ppm));
+    }
+    return worst;
+}
+
+static void test_rate_estimator_dropouts(void) {
+    /* A device that drops out for a moment loses frames for good.  That is a
+     * step, not a clock running hundreds of ppm slow for the next seconds. */
+    static const double dropout_ms[] = {0.5, 1, 2, 5, 20, 100};
+    for (size_t i = 0; i < sizeof(dropout_ms) / sizeof(dropout_ms[0]); i++) {
+        RateEstimator e;
+        double        t = 0.0;
+        uint64_t      f = 0;
+        rate_reset(&e);
+        rate_feed(&e, &t, &f, 6.0, 40.0);
+        t += dropout_ms[i] * 1e-3;
+        CHECK(rate_feed(&e, &t, &f, 1.5, 40.0) < 60.0);
+        t += dropout_ms[i] * 1e-3;
+        CHECK(rate_feed(&e, &t, &f, 6.0, 40.0) < 60.0);
+        CHECK(e.valid && fabs(rate_position(&e, t, 48000.0) - (double)f) < 12.0);
+    }
+    /* A clock that really changes its speed still has to be followed. */
+    RateEstimator e;
+    double        t = 0.0;
+    uint64_t      f = 0;
+    rate_reset(&e);
+    rate_feed(&e, &t, &f, 6.0, 0.0);
+    rate_feed(&e, &t, &f, 5.0, 400.0);
+    CHECK(e.valid && fabs(e.rate - 1.0004) < 20e-6);
+}
+
 static void test_sample_from_float(void) {
     /* Clipped peaks must keep their sign. */
     CHECK(sample_from_float(1.0) == INT32_MAX);
@@ -1220,6 +1259,7 @@ int main(void) {
     test_rx_seq();
     test_burst_est();
     test_rate_estimator();
+    test_rate_estimator_dropouts();
     test_sample_from_float();
 
     printf("unit tests: %d checks, %d failure(s)\n", g_checks, g_failures);

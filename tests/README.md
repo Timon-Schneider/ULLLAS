@@ -81,6 +81,14 @@ findings ledger.  `results.json` carries a `gate` field per scenario (`strict`,
 `smoke`, `diagnostic`, `control`, `expected`, `sensitivity` or `harness`) plus
 `strict_total`/`strict_passed`.
 
+Audio is lost for good while a shared CI machine pauses one of the processes,
+whatever the receiver does.  The test backend and the emulator therefore record
+how long they were kept from running.  A scenario that failed **and** stalled
+for more than half its jitter buffer is repeated (at most three attempts); a
+failure without a measured stall stands.  The report shows the longest stall
+and the number of attempts, the files of a repeated run stay in
+`<scenario>.stalled-N`.
+
 `--quick` is the deterministic CI matrix (5 clean-quality scenarios) using a larger 2048-frame/jitter-8 safety buffer because hosted runners cannot schedule the tight 2.7 ms callback cadence reliably.  The full Linux matrix uses the tight default 128-frame/jitter-2 settings for the strict quality gate.
 `--full` adds formats, buffer/jitter sizes, clock-drift directions, marker
 latency, multi-receiver fan-out, buffer soak diagnostics, more network

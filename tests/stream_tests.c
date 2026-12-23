@@ -58,6 +58,7 @@ typedef struct {
     int    stray_ahead;               /* ... this many packets ahead */
     double rival_from;                /* second sender on the same port */
     double phase;                     /* shifts the callbacks against the packets, s */
+    double tx_dropout_at, rx_dropout_at, dropout_len; /* the device stands still for a moment */
     double seconds;
 } Sim;
 
@@ -159,7 +160,7 @@ typedef struct {
     uint32_t   seq;
     uint64_t   ts;
     int        in_group;
-    int        restarted;
+    int        restarted, dropped;
     uint8_t    parity[1444];
     Packet     pending; /* parity following a data packet */
 } Tx;
@@ -175,6 +176,11 @@ static void tx_next(Tx *t, Packet *p) {
         } else {
             double rate = SR * (1.0 + s->tx_ppm * 1e-6);
             when        = t->start + (double)(t->block + 1) * s->tx_block / rate;
+            if (s->tx_dropout_at > 0 && !t->dropped && t->chunk == 0 && when >= s->tx_dropout_at) {
+                t->dropped = 1;
+                t->start += s->dropout_len;
+                continue;
+            }
             if (s->restart_at > 0 && !t->restarted && when >= s->restart_at) {
                 t->restarted = 1;
                 t->start     = s->restart_at + s->restart_pause;
@@ -247,6 +253,7 @@ static void simulate(Result *r, const Sim *s) {
     long    rival = 0;
     for (long cb = 0;; cb++) {
         double at = 0.0007 + s->phase + (double)(cb / burst) * burst * s->rx_block / SR + (double)(cb % burst) * 20e-6;
+        if (s->rx_dropout_at > 0 && at >= s->rx_dropout_at) at += s->dropout_len;
         if (at >= s->seconds) break;
         while (next.at <= at) {
             rx_packet(&r->st, next.seq, next.ts, next.frames, next.parity, s->tx_fec, next.data,
@@ -459,10 +466,13 @@ static void test_surplus_trim(void) {
     ReceiverState *st = &g_r.st;
     rx_open(&g_r, &s);
     size_t skip = 0;
-    for (int i = 0; i < 375; i++) skip += rx_surplus_frames(st, 640 + 512, 640, 0, 128, 128);
-    CHECK(skip == 512);
+    int    n    = 0;
+    for (; skip == 0 && n < 1000; n++) skip = rx_surplus_frames(st, 640 + 200, 640, 0, 128, 128);
+    CHECK(skip == 200 && n == 375);
+    for (skip = 0, n = 0; skip == 0 && n < 1000; n++) skip = rx_surplus_frames(st, 640 + 512, 640, 0, 128, 128);
+    CHECK(skip == 512 && n < 300); /* an obvious backlog goes sooner */
     skip = 0;
-    for (int i = 0; i < 375; i++) skip += rx_surplus_frames(st, i < 370 ? 640 + 512 : 640, 640, 0, 128, 128);
+    for (n = 0; n < 375; n++) skip += rx_surplus_frames(st, n < 370 ? 640 + 200 : 640, 640, 0, 128, 128);
     CHECK(skip == 0);
 
     /* The cross-fade ends exactly where playback continues, also if the two
@@ -511,6 +521,31 @@ static void test_drift_compensation(void) {
     CHECK(fabs(r->ratio_max_ppm - 300.0) < 150.0);
     CHECK(r->st.tx_clock.unc_ppm >= 0.0 && r->st.tx_clock.unc_ppm < DRIFT_FEED_MAX_UNC_PPM);
     CHECK(r->st.underruns <= 1);
+}
+
+/* A sound card dropping out for a moment used to bend the pitch by up to 23
+ * cents for seconds: its lost frames were mistaken for a slower clock, and the
+ * surplus piling up meanwhile was drained without any limit. */
+static void test_device_dropout(void) {
+    static const int block[] = {128, 256, 512}, ms[] = {1, 5, 20, 60};
+    for (size_t i = 0; i < sizeof(block) / sizeof(block[0]); i++) {
+        Sim s = {.tx_block = block[i], .rx_block = block[i], .jitter = 2, .drift_comp = 1, .tx_ppm = 40,
+                 .net_jitter = 30e-6, .seconds = 20};
+        double undisturbed = run(s)->latency_end;
+        for (size_t k = 0; k < sizeof(ms) / sizeof(ms[0]); k++) {
+            s.dropout_len = ms[k] * 1e-3;
+            for (int side = 0; side < 2; side++) {
+                s.tx_dropout_at = side ? 15.5 : 0;
+                s.rx_dropout_at = side ? 0 : 15.5;
+                Result *r = run(s);
+                CHECK(r->ratio_max_ppm < 2800.0); /* 5 cents */
+                CHECK(r->st.underruns <= 1);
+                /* A large surplus is skipped, and that must hit the target; a
+                 * small one drains at less than one cent, which takes longer. */
+                if (ms[k] == 60 && !side) CHECK(fabs(r->latency_end - undisturbed) < 20.0 + 0.1 * block[i]);
+            }
+        }
+    }
 }
 
 static void test_fec(void) {
@@ -714,6 +749,7 @@ int main(void) {
     test_unequal_blocks_start_at_target();
     test_surplus_trim();
     test_drift_compensation();
+    test_device_dropout();
     test_fec();
     test_oversized_callback();
     test_sender_packets();

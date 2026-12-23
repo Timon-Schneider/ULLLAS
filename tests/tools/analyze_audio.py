@@ -685,6 +685,11 @@ def telemetry_time_warp(path: str | Path | None, out_frames: int) -> Optional[np
         if not math.isfinite(ratio) or ratio <= 0.0:
             ratio = 1.0
         step = 1.0 / ratio
+        # Surplus audio the receiver dropped in this callback, for example when
+        # two packets arrived at once right before playback started.
+        if idx + 1 < len(rows):
+            p += max(0, int(rows[idx + 1].get("skipped", 0) or 0)
+                     - int(row.get("skipped", 0) or 0))
         m = min(nf, max(0, out_frames - start))
         if start >= 0 and m > 0:
             pos[start:start + m] = p + np.arange(m, dtype=np.float64) * step
@@ -1287,7 +1292,7 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
         finite = np.flatnonzero(np.isfinite(tele_pos_full))
         if finite.size:
             # For drift-comp streams the telemetry timeline tells us exactly
-            # where the first processed sample (reference index 0) played.
+            # where the first processed sample played.
             # Periodic probe tones can make correlation pick a period-aliased
             # lag far from the true stream onset.
             onset_frame = int(finite[0])

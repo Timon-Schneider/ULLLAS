@@ -81,10 +81,9 @@ def main(argv: list[str]) -> int:
             for idx, line in enumerate(report_lines):
                 if "Result: **FAIL**" in line:
                     failures.append(line)
-                    for nxt in report_lines[idx + 1:idx + 5]:
-                        if "Reasons:" in nxt:
+                    for nxt in report_lines[idx + 1:idx + 6]:
+                        if "Reasons:" in nxt or "Machine:" in nxt:
                             failures.append(nxt)
-                            break
             if failures:
                 selected = failures[-20:] + selected
             elif context:

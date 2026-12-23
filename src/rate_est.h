@@ -21,6 +21,10 @@ extern "C" {
 #define RATE_BIN_S          0.040
 #define RATE_RECALC_S       0.10
 #define RATE_MAX_POINTS     128 /* > RATE_WINDOW_S / RATE_BIN_S */
+/* A lasting step (device dropout) needs this many samples on either side and
+ * has to improve the fit this much (F statistic) to be taken for one. */
+#define RATE_STEP_POINTS    3
+#define RATE_STEP_MIN_F     60.0
 /* Counter and clock disagreeing by more than this is a discontinuity (sender
  * restart, stray packet, stalled device), not jitter: start over. */
 #define RATE_MAX_SKEW_S     1.0

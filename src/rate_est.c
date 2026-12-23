@@ -111,6 +111,51 @@ static int fit_model(const double *u, const double *y, int n, int quadratic,
     return 0;
 }
 
+/* A device that drops out for a moment loses frames for good: from then on every
+ * sample is late by the same amount.  Fitted as it is, that step looks like a
+ * change of speed by hundreds of ppm for as long as it is in the window.  Find
+ * the split for which "straight line plus one step" explains the samples best.
+ * Returns its index and the step, or 0 if there is no clear one. */
+static int find_step(const double *u, const double *y, int n, double *step) {
+    double a, b, c, r[RATE_MAX_POINTS];
+    if (n < 2 * RATE_STEP_POINTS + 2 || fit_model(u, y, n, 0, &a, &b, &c, NULL) != 0) return 0;
+
+    double mean = 0.0, rss = 0.0, suu = 0.0;
+    for (int i = 0; i < n; i++) mean += u[i] / (double)n;
+    for (int i = 0; i < n; i++) {
+        r[i] = y[i] - (a + b * u[i]);
+        rss += r[i] * r[i];
+        suu += (u[i] - mean) * (u[i] - mean);
+    }
+    /* Least squares with an additional 0/1 regressor, from running sums. */
+    int    best = 0;
+    double best_gain = 0.0, sum_r = 0.0, sum_u = 0.0;
+    for (int k = n - 1; k >= RATE_STEP_POINTS; k--) {
+        double m = (double)(n - k);
+        sum_r += r[k];
+        sum_u += u[k] - mean;
+        if (n - k < RATE_STEP_POINTS) continue;
+        double d = m - m * m / (double)n - sum_u * sum_u / suu;
+        if (d > 1e-9 && sum_r * sum_r / d > best_gain) {
+            best_gain = sum_r * sum_r / d;
+            best      = k;
+            *step     = sum_r / d;
+        }
+    }
+    double rest = rss - best_gain;
+    if (best == 0 || fabs(*step) < 1.0 || best_gain * (double)(n - 3) < RATE_STEP_MIN_F * rest) return 0;
+
+    /* A real change of speed bends the line; prefer that explanation unless
+     * the step is clearly the better one. */
+    double qa, qb, qc, bent = 0.0;
+    if (fit_model(u, y, n, 1, &qa, &qb, &qc, NULL) != 0) return best;
+    for (int i = 0; i < n; i++) {
+        double q = y[i] - (qa + qb * u[i] + qc * u[i] * u[i]);
+        bent += q * q;
+    }
+    return rest < 0.25 * bent ? best : 0;
+}
+
 static void rate_compute(RateEstimator *e, double now, double nominal_rate) {
     if (e->count < RATE_MIN_POINTS || nominal_rate <= 0.0) return;
 
@@ -118,6 +163,7 @@ static void rate_compute(RateEstimator *e, double now, double nominal_rate) {
     double cutoff = now - RATE_WINDOW_S;
     double u[RATE_MAX_POINTS];
     double y[RATE_MAX_POINTS];
+    int    slot[RATE_MAX_POINTS];
 
     int    n = 0;
     double t_first = 0.0, t_last = 0.0;
@@ -135,9 +181,21 @@ static void rate_compute(RateEstimator *e, double now, double nominal_rate) {
          * quadratic coefficient removes the lag of a linear clock ramp. */
         u[n] = (tt - now) / RATE_WINDOW_S;
         y[n] = e->f[k] - y0;
+        slot[n] = k;
         n++;
     }
     if (n < RATE_MIN_POINTS || (t_last - t_first) < RATE_MIN_SPAN_S) return;
+
+    /* Move everything before a step onto the line of what came after it. */
+    for (int pass = 0; pass < 4; pass++) {
+        double step  = 0.0;
+        int    split = find_step(u, y, n, &step);
+        if (split == 0) break;
+        for (int i = 0; i < split; i++) {
+            y[i] += step;
+            e->f[slot[i]] += step;
+        }
+    }
 
     double span = t_last - t_first;
     double a = 0.0, b = 0.0, c = 0.0;
