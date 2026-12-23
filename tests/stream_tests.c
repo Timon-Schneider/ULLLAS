@@ -1,25 +1,29 @@
 /*
  * Deterministic tests of the complete receive path (and the sender's packets).
  *
- * This includes the real main.c, but time comes from a virtual clock and the
- * packets are handed to rx_handle_packet() directly.  Minutes of streaming
- * with outages, jitter, clock drift and bursty drivers run in milliseconds and
- * give the same result every time, which wall-clock tests cannot.
+ * This runs the real receiver (receiver.c and the units below it), but time comes
+ * from a virtual clock and the packets are handed to rx_stream_packet() directly.
+ * Minutes of streaming with outages, jitter, clock drift and bursty drivers run in
+ * milliseconds and give the same result every time, which wall-clock tests cannot.
  *
  * Every sample carries its frame index in the sender's timeline, so the output
  * tells exactly which audio was played when.
  */
 
 static double g_now;
-static double test_virtual_seconds(void) {
+double        test_virtual_seconds(void); /* the clock of platform.c */
+double        test_virtual_seconds(void) {
     return g_now;
 }
 
-#define ULLLAS_TEST_VIRTUAL_TIME
-#define main ulllas_main
-#include "../src/main.c"
+#include "receiver.h"
+#include "platform.h"
 #include "udp_chunk.h"
-#undef main
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static int g_failures = 0;
 static int g_checks   = 0;
@@ -43,6 +47,7 @@ static int g_checks   = 0;
 typedef struct {
     int    tx_block, rx_block, jitter;
     int    drift_comp;
+    int    plc;
     int    tx_fec, rx_fec;
     int    drop_parity;               /* the network loses exactly the parity packets */
     int    callback_burst;            /* callbacks run back-to-back */
@@ -63,8 +68,8 @@ typedef struct {
 } Sim;
 
 typedef struct {
-    ReceiverState st;
-    Config        cfg;
+    Receiver rx;
+    Config   cfg;
     /* Latency in frames: sender position now minus position being played. */
     double latency_mean, latency_max; /* second half of the run */
     double latency_end;               /* last second */
@@ -94,53 +99,87 @@ static void put_samples(uint8_t *p, uint64_t first, int frames, int32_t offset) 
 }
 
 static void rx_open(Result *r, const Sim *s) {
-    ReceiverState *st = &r->st;
     memset(r, 0, sizeof(*r));
-    r->cfg.jitter_packets  = (unsigned)s->jitter;
-    r->cfg.fec_group_size  = (unsigned)s->rx_fec;
-    st->cfg                = &r->cfg;
-    st->channels           = 2;
-    st->buffer_size        = s->rx_block;
-    st->sample_rate        = SR;
-    st->bit_depth          = 24;
-    st->drift_comp_enabled = s->drift_comp;
-    st->fec_enabled        = s->rx_fec > 0;
-    st->jitter_target_frames = (int)rx_jitter_packets(&r->cfg) * s->rx_block;
-    int max_packet            = udp_compute_max_samples_per_packet(2, 24);
-    st->unpack_scratch_frames = (size_t)(max_packet > s->rx_block ? max_packet : s->rx_block);
-    st->unpack_scratch        = (int32_t *)calloc(st->unpack_scratch_frames * 2, sizeof(int32_t));
-    st->src_buf_frames        = (size_t)s->rx_block * 2 + 128;
-    st->src_buf               = (int32_t *)calloc(st->src_buf_frames * 2, sizeof(int32_t));
-    st->fade_buf              = (int32_t *)calloc(st->src_buf_frames * 4, sizeof(int32_t));
-    CHECK(rb_init(&st->rb, RX_RB_FRAMES, 2) == 0);
-    plc_init(&st->plc, 2, SR, 0);
-    rate_reset(&st->tx_rate);
-    rate_reset(&st->rx_rate);
-    tx_clock_publish(st);
-    rx_reset_trim(st);
-    drift_src_init_capacity(&st->src, 2, st->src_buf_frames + 256);
-    st->src_ratio = st->feed_smooth = 1.0;
-    if (st->fec_enabled) CHECK(fec_rx_init(&st->fec, s->rx_fec, (size_t)max_packet * BYTES) == 0);
+    r->cfg.jitter_packets    = (unsigned)s->jitter;
+    r->cfg.fec_group_size    = (unsigned)s->rx_fec;
+    r->cfg.drift_comp        = s->drift_comp != 0;
+    r->cfg.plc               = s->plc != 0;
+    r->cfg.verbose           = true;
+    r->cfg.bit_depth         = 24;
+    r->cfg.out_channel_count = 2;
+    CHECK(receiver_init(&r->rx, &r->cfg, SR, s->rx_block) == 0);
 }
 
 static void rx_close(Result *r) {
-    rb_destroy(&r->st.rb);
-    fec_rx_destroy(&r->st.fec);
-    drift_src_destroy(&r->st.src);
-    free(r->st.unpack_scratch);
-    free(r->st.src_buf);
-    free(r->st.fade_buf);
+    receiver_destroy(&r->rx);
 }
 
-static void rx_packet(ReceiverState *st, uint32_t seq, uint64_t ts, int frames, int flags, int fec, const uint8_t *payload,
+static void rx_packet(Receiver *rx, uint32_t seq, uint64_t ts, int frames, int flags, int fec, const uint8_t *payload,
                       size_t len, double at) {
     /* Exactly sized copy, so that ASAN sees any read past the packet. */
     uint8_t  *copy = (uint8_t *)malloc(len);
     PcmHeader h    = {PCM_PROTO_MAGIC, seq, ts, 24, 2, (uint16_t)frames, SR, (uint8_t)flags, (uint8_t)fec};
     memcpy(copy, payload, len);
     g_now = at;
-    rx_handle_packet(st, &h, copy, len, at);
+    rx_stream_packet(&rx->net, &h, copy, len, at);
     free(copy);
+}
+
+/* --trace FILE: the exact behaviour of every simulated run.  The hash covers all
+ * output samples and the complete playback state after every single callback, so
+ * two builds behave identically if and only if they write identical files.  The
+ * readable values only help to see what differs. */
+static FILE    *g_trace;
+static int      g_trace_run;
+static uint64_t g_trace_hash;
+static double   g_trace_next;
+
+static void trace_add(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) g_trace_hash = (g_trace_hash ^ p[i]) * 1099511628211ull;
+}
+
+static void trace_start(const Sim *s) {
+    if (!g_trace) return;
+    g_trace_hash = 14695981039346656037ull;
+    g_trace_next = 0.0;
+    fprintf(g_trace, "run %d: blocks %d/%d jitter %d drift %d fec %d/%d burst %d ppm %g\n", ++g_trace_run, s->tx_block,
+            s->rx_block, s->jitter, s->drift_comp, s->tx_fec, s->rx_fec, s->callback_burst, s->tx_ppm);
+}
+
+static void trace_callback(const Receiver *rx, double at, const int32_t *l, const int32_t *r, int frames) {
+    if (!g_trace) return;
+    const double   real[]  = {rx->drift.ratio, rx->drift.level, rx->drift.feed, rx->drift.centre, rx->src.read_frac,
+                              rx->jb.trim_sum};
+    const uint64_t count[] = {rx->jb.rb.write_frames, rx->jb.rb.read_frames, rx->src.avail, (uint64_t)rx->jb.playing,
+                              (uint64_t)rx->underruns, rx->src_starved, rx->jb.skipped, rx->jb.trim_count,
+                              (uint64_t)rx->jb.tx_burst_frames, rx->jb.level_min, rx->jb.level_max};
+    trace_add(l, (size_t)frames * sizeof(*l));
+    trace_add(r, (size_t)frames * sizeof(*r));
+    trace_add(real, sizeof(real));
+    trace_add(count, sizeof(count));
+    if (at < g_trace_next) return;
+    g_trace_next = at + 1.0;
+    fprintf(g_trace,
+            "%8.3f %016llx ratio %.17g level %.17g feed %.17g centre %.17g ring %llu fifo %llu under %d skip %llu\n",
+            at, (unsigned long long)g_trace_hash, real[0], real[1], real[2], real[3],
+            (unsigned long long)(count[0] - count[1]), (unsigned long long)count[2], rx->underruns,
+            (unsigned long long)count[6]);
+}
+
+static void trace_end(const Result *r) {
+    const RxStream *net = &r->rx.net;
+    if (!g_trace) return;
+    fprintf(g_trace,
+            "  end    %016llx frames %llu packets %llu lost %llu dups %llu reorders %llu recovered %llu fec %llu/%llu "
+            "underruns %d starved %llu skipped %llu latency %.17g/%.17g/%.17g silence %.17g jumps %ld "
+            "foreign %ld peak %d\n",
+            (unsigned long long)g_trace_hash, (unsigned long long)net->frames, (unsigned long long)net->packets,
+            (unsigned long long)net->lost, (unsigned long long)net->dups, (unsigned long long)net->reorders,
+            (unsigned long long)net->recovered, (unsigned long long)net->fec_data, (unsigned long long)net->fec_parity,
+            r->rx.underruns, (unsigned long long)r->rx.src_starved, (unsigned long long)r->rx.jb.skipped,
+            r->latency_mean, r->latency_max, r->latency_end, r->silence_max, r->jumps, r->foreign_frames,
+            (int)net->peak);
 }
 
 typedef struct {
@@ -244,6 +283,7 @@ static void simulate(Result *r, const Sim *s) {
     memset(&tx, 0, sizeof(tx));
     tx.s = s;
     rx_open(r, s);
+    trace_start(s);
     tx_next(&tx, &next);
 
     double  sum = 0, end_sum = 0, silent_since = -1.0;
@@ -256,17 +296,17 @@ static void simulate(Result *r, const Sim *s) {
         if (s->rx_dropout_at > 0 && at >= s->rx_dropout_at) at += s->dropout_len;
         if (at >= s->seconds) break;
         while (next.at <= at) {
-            rx_packet(&r->st, next.seq, next.ts, next.frames, next.parity, s->tx_fec, next.data,
+            rx_packet(&r->rx, next.seq, next.ts, next.frames, next.parity, s->tx_fec, next.data,
                       (size_t)next.frames * BYTES, next.at);
             if (s->stray_at > 0 && !stray && next.at >= s->stray_at) {
                 stray = 1;
-                rx_packet(&r->st, next.seq + (uint32_t)s->stray_ahead, next.ts + (uint64_t)s->stray_ahead * 240u,
+                rx_packet(&r->rx, next.seq + (uint32_t)s->stray_ahead, next.ts + (uint64_t)s->stray_ahead * 240u,
                           next.frames, 0, s->tx_fec, next.data, (size_t)next.frames * BYTES, next.at + 1e-6);
             }
             if (s->rival_from > 0 && next.at >= s->rival_from) {
                 uint8_t other[240 * BYTES];
                 put_samples(other, (uint64_t)rival * 240u, 240, 4100000);
-                rx_packet(&r->st, 5000000u + (uint32_t)rival, (uint64_t)rival * 240u, 240, 0, 0, other, sizeof(other),
+                rx_packet(&r->rx, 5000000u + (uint32_t)rival, (uint64_t)rival * 240u, 240, 0, 0, other, sizeof(other),
                           next.at + 2e-6);
                 rival++;
             }
@@ -274,7 +314,8 @@ static void simulate(Result *r, const Sim *s) {
         }
 
         g_now = at;
-        receiver_callback(NULL, outp, s->rx_block, &r->st);
+        receiver_callback(NULL, outp, s->rx_block, &r->rx);
+        trace_callback(&r->rx, at, out[0], out[1], s->rx_block);
 
         double sender_pos = (at - tx.start) * SR * (1.0 + s->tx_ppm * 1e-6);
         for (int i = 0; i < s->rx_block; i++) {
@@ -296,7 +337,7 @@ static void simulate(Result *r, const Sim *s) {
             if (prev >= 0 && (step < 0 || step > 2)) r->jumps++;
             prev = v;
         }
-        if (at > s->seconds * 0.5 && ATOMIC_LOAD_INT(&r->st.started) && out[0][0] > 0) {
+        if (at > s->seconds * 0.5 && r->rx.jb.playing && out[0][0] > 0) {
             double pos     = fmod(sender_pos, 4000000.0);
             double latency = pos - (double)(out[0][0] >> 8);
             if (latency > -1000.0) {
@@ -308,12 +349,13 @@ static void simulate(Result *r, const Sim *s) {
                     end_n++;
                 }
             }
-            double ppm = fabs(r->st.src_ratio - 1.0) * 1e6;
+            double ppm = fabs(r->rx.drift.ratio - 1.0) * 1e6;
             if (s->drift_comp && ppm > r->ratio_max_ppm) r->ratio_max_ppm = ppm;
         }
     }
     r->latency_mean = n ? sum / (double)n : -1.0;
     r->latency_end  = end_n ? end_sum / (double)end_n : -1.0;
+    trace_end(r);
     rx_close(r);
 }
 
@@ -333,7 +375,7 @@ static Result *run(Sim s) {
 
 static void test_clean_stream(void) {
     Result *r = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 2, .seconds = 20});
-    CHECK(r->st.underruns == 0 && r->jumps == 0 && r->st.total_packets_lost == 0);
+    CHECK(r->rx.underruns == 0 && r->jumps == 0 && r->rx.net.lost == 0);
     CHECK(r->latency_max <= NOMINAL(128, 2));
 }
 
@@ -346,7 +388,7 @@ static void test_outage_keeps_latency(void) {
             int packets = fec ? fec + 1 : 2;
             CHECK(r->latency_end <= NOMINAL(240, packets));
             CHECK(r->silence_max < 1.1);
-            CHECK(r->st.underruns <= 2);
+            CHECK(r->rx.underruns <= 2);
             /* One discontinuity, not a second one when surplus is cut. */
             if (!drift) CHECK(r->jumps == 1);
         }
@@ -360,7 +402,7 @@ static void test_backlog_is_trimmed(void) {
         Result *r = run((Sim){.tx_block = 240, .rx_block = 240, .jitter = 2, .drift_comp = drift, .stall_at = 2,
                               .stall_len = 0.4, .seconds = 30});
         CHECK(r->latency_end <= NOMINAL(240, 2));
-        CHECK(r->st.underruns <= 1);
+        CHECK(r->rx.underruns <= 1);
         CHECK(r->ratio_max_ppm < 200.0);
     }
 }
@@ -378,7 +420,7 @@ static void test_bad_link_never_adds_latency(void) {
             stalls.stall_len   = 0.040;
             stalls.stall_every = 3;
             Result *r          = run(stalls);
-            CHECK(r->st.underruns > 10); /* the stalls do exceed the cushion */
+            CHECK(r->rx.underruns > 10); /* the stalls do exceed the cushion */
             CHECK(r->latency_mean <= NOMINAL(128, jitter));
 
             /* Random delays count as network latency (mean 1 ms = 48 frames).
@@ -396,7 +438,7 @@ static void test_bad_link_never_adds_latency(void) {
 static void test_uncompensated_drift_is_bounded(void) {
     Result *r = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 2, .tx_ppm = 200, .seconds = 120});
     CHECK(r->latency_max <= NOMINAL(128, 2) + 128);
-    CHECK(r->st.underruns == 0);
+    CHECK(r->rx.underruns == 0);
 }
 
 static void test_stray_packet(void) {
@@ -404,7 +446,7 @@ static void test_stray_packet(void) {
     for (size_t i = 0; i < sizeof(ahead) / sizeof(ahead[0]); i++) {
         Result *r = run((Sim){.tx_block = 240, .rx_block = 240, .jitter = 2, .stray_at = 5, .stray_ahead = ahead[i],
                               .seconds = 10});
-        CHECK(r->st.underruns == 0);
+        CHECK(r->rx.underruns == 0);
         CHECK(r->jumps == 0);
         CHECK(r->silence_max == 0.0);
     }
@@ -413,7 +455,7 @@ static void test_stray_packet(void) {
 static void test_second_sender_is_ignored(void) {
     Result *r = run((Sim){.tx_block = 240, .rx_block = 240, .jitter = 2, .rival_from = 3, .seconds = 8});
     CHECK(r->foreign_frames == 0);
-    CHECK(r->st.underruns == 0 && r->jumps == 0);
+    CHECK(r->rx.underruns == 0 && r->jumps == 0);
 }
 
 /* The new stream must be picked up at once, even if its first packets are
@@ -439,7 +481,7 @@ static void test_block_size_mismatch_and_bursts(void) {
             Result *r = run((Sim){.tx_block = c[i].tx, .rx_block = c[i].rx, .jitter = c[i].jitter,
                                   .callback_burst = c[i].burst, .drift_comp = drift, .tx_ppm = drift ? 60 : 0,
                                   .net_jitter = 30e-6, .seconds = 40});
-            CHECK(r->st.underruns == 0);
+            CHECK(r->rx.underruns == 0);
         }
     }
 }
@@ -455,31 +497,31 @@ static void test_unequal_blocks_start_at_target(void) {
             Result *r = run((Sim){.tx_block = c[i].tx, .rx_block = c[i].rx, .jitter = c[i].jitter, .drift_comp = k & 1,
                                   .phase = (k / 2) * 0.0009, .seconds = 10});
             CHECK(r->latency_max <= NOMINAL(c[i].rx, c[i].jitter) - c[i].rx + c[i].tx + 8);
-            CHECK(r->st.underruns == 0);
+            CHECK(r->rx.underruns == 0);
         }
     }
 }
 
 /* A surplus is only cut while it is there, and never deeper than it is. */
 static void test_surplus_trim(void) {
-    Sim            s  = {.tx_block = 128, .rx_block = 128, .jitter = 4};
-    ReceiverState *st = &g_r.st;
-    rx_open(&g_r, &s);
+    static JitterBuf jb;
+    JbBlock          b = {.frames = 128, .want = 640, .rx_burst = 128, .skip_limit = 128};
+    CHECK(jb_init(&jb, 2, SR, 128, 512, 384, 0) == 0);
     size_t skip = 0;
     int    n    = 0;
-    for (; skip == 0 && n < 1000; n++) skip = rx_surplus_frames(st, 640 + 200, 640, 0, 128, 128);
+    for (; skip == 0 && n < 1000; n++) skip = jb_surplus(&jb, &b, 640 + 200);
     CHECK(skip == 200 && n == 375);
-    for (skip = 0, n = 0; skip == 0 && n < 1000; n++) skip = rx_surplus_frames(st, 640 + 512, 640, 0, 128, 128);
+    for (skip = 0, n = 0; skip == 0 && n < 1000; n++) skip = jb_surplus(&jb, &b, 640 + 512);
     CHECK(skip == 512 && n < 300); /* an obvious backlog goes sooner */
     skip = 0;
-    for (n = 0; n < 375; n++) skip += rx_surplus_frames(st, n < 370 ? 640 + 200 : 640, 640, 0, 128, 128);
+    for (n = 0; n < 375; n++) skip += jb_surplus(&jb, &b, n < 370 ? 640 + 200 : 640);
     CHECK(skip == 0);
 
     /* The cross-fade ends exactly where playback continues, also if the two
      * parts overlap (skip < block); without enough audio nothing is skipped. */
     static int32_t ramp[2 * 1000], out[2 * 100];
     for (int i = 0; i < 2000; i++) ramp[i] = (i / 2) * 1000;
-    rb_write_interleaved(&st->rb, ramp, 1000);
+    jb_write(&jb, ramp, 1000);
     static const struct {
         size_t skip, done;
         int    next;
@@ -487,12 +529,12 @@ static void test_surplus_trim(void) {
     for (size_t i = 0; i < sizeof(step) / sizeof(step[0]); i++) {
         int first = i ? step[i - 1].next : 0;
         skip      = step[i].skip;
-        CHECK(rx_read_ring(st, out, 100, &skip) == 100 && skip == step[i].done);
+        CHECK(jb_read(&jb, out, 100, &skip) == 100 && skip == step[i].done);
         CHECK(out[0] >= first * 1000 && out[0] <= (first + 2) * 1000);
         CHECK(out[198] <= (step[i].next - 1) * 1000 && out[198] >= (step[i].next - 3) * 1000);
-        CHECK(rb_available_read_frames(&st->rb) == (size_t)(1000 - step[i].next));
+        CHECK(rb_available_read_frames(&jb.rb) == (size_t)(1000 - step[i].next));
     }
-    rx_close(&g_r);
+    jb_destroy(&jb);
 }
 
 /* The latency must be held, not just the average fill level. */
@@ -501,7 +543,7 @@ static void test_drift_compensation(void) {
     for (size_t i = 0; i < sizeof(ppm) / sizeof(ppm[0]); i++) {
         Result *r = run((Sim){.tx_block = 256, .rx_block = 256, .jitter = 1, .drift_comp = 1, .tx_ppm = ppm[i],
                               .net_jitter = 30e-6, .seconds = 60});
-        CHECK(r->st.underruns == 0 && r->st.src_starved == 0);
+        CHECK(r->rx.underruns == 0 && r->rx.src_starved == 0);
         CHECK(r->jumps == 0);
         CHECK(r->latency_max - r->latency_mean < 24.0);
         CHECK(fabs(r->ratio_max_ppm - fabs(ppm[i])) < 60.0);
@@ -519,8 +561,8 @@ static void test_drift_compensation(void) {
     Result *r = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 4, .drift_comp = 1, .tx_ppm = 300,
                           .net_jitter = 1e-3, .seconds = 60});
     CHECK(fabs(r->ratio_max_ppm - 300.0) < 150.0);
-    CHECK(r->st.tx_clock.unc_ppm >= 0.0 && r->st.tx_clock.unc_ppm < DRIFT_FEED_MAX_UNC_PPM);
-    CHECK(r->st.underruns <= 1);
+    CHECK(r->rx.tx_clock.unc_ppm >= 0.0 && r->rx.tx_clock.unc_ppm < 60.0);
+    CHECK(r->rx.underruns <= 1);
 }
 
 /* A sound card dropping out for a moment used to bend the pitch by up to 23
@@ -539,7 +581,7 @@ static void test_device_dropout(void) {
                 s.rx_dropout_at = side ? 0 : 15.5;
                 Result *r = run(s);
                 CHECK(r->ratio_max_ppm < 2800.0); /* 5 cents */
-                CHECK(r->st.underruns <= 1);
+                CHECK(r->rx.underruns <= 1);
                 /* A large surplus is skipped, and that must hit the target; a
                  * small one drains at less than one cent, which takes longer. */
                 if (ms[k] == 60 && !side) CHECK(fabs(r->latency_end - undisturbed) < 20.0 + 0.1 * block[i]);
@@ -555,15 +597,15 @@ static void test_fec(void) {
         int     n = groups[i];
         Result *r = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 2, .tx_fec = n, .rx_fec = n, .loss = 0.002,
                               .seconds = 30});
-        CHECK(r->st.total_recovered > 10);
-        CHECK(r->st.underruns == 0);
+        CHECK(r->rx.net.recovered > 10);
+        CHECK(r->rx.underruns == 0);
         CHECK(r->latency_max <= NOMINAL(128, n + 1));
     }
 
     /* --jitter 1 stays one packet less than --jitter 2. */
     Result *r1 = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 1, .tx_fec = 4, .rx_fec = 4, .loss = 0.002,
                            .seconds = 30});
-    CHECK(r1->st.total_recovered > 10 && r1->st.underruns == 0);
+    CHECK(r1->rx.net.recovered > 10 && r1->rx.underruns == 0);
     CHECK(r1->latency_max <= NOMINAL(128, 4));
 
     /* Buffer sizes differ: the FEC layout follows the sender's packets. */
@@ -572,7 +614,7 @@ static void test_fec(void) {
         Result *r = run((Sim){.tx_block = sizes[i][0], .rx_block = sizes[i][1], .jitter = 8, .tx_fec = 4, .rx_fec = 4,
                               .seconds = 5});
         CHECK(r->foreign_frames == 0);
-        CHECK(r->st.total_frames_rx > 4 * SR);
+        CHECK(r->rx.net.frames > 4 * SR);
         CHECK(r->jumps == 0 || sizes[i][0] > 8 * sizes[i][1]);
     }
 
@@ -584,14 +626,14 @@ static void test_fec(void) {
         Result    *r    = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 2, .tx_fec = mode[0], .rx_fec = mode[1],
                                     .drop_parity = i % 2, .seconds = 10});
         CHECK(r->jumps == 0 && r->foreign_frames == 0);
-        CHECK(r->st.underruns == 0 && r->st.total_packets_lost == 0);
+        CHECK(r->rx.underruns == 0 && r->rx.net.lost == 0);
         CHECK(r->latency_max <= NOMINAL(128, mode[1] ? mode[1] + 1 : 2));
     }
     /* A packet lost right before an unused parity packet has to be concealed
      * like any other, or each one costs a packet of the jitter buffer. */
     double intact = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 3, .tx_fec = 4, .seconds = 5})->latency_mean;
     Result *r     = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 3, .tx_fec = 4, .loss = 0.01, .seconds = 60});
-    CHECK(r->st.total_packets_lost > 100 && r->st.underruns == 0);
+    CHECK(r->rx.net.lost > 100 && r->rx.underruns == 0);
     CHECK(fabs(r->latency_end - intact) < 1.0);
 }
 
@@ -607,9 +649,9 @@ static void test_oversized_callback(void) {
         int     bad  = 0;
         for (int k = 0; k < 400; k++) {
             put_samples(data, (uint64_t)k * 128u, 128, 0);
-            rx_packet(&g_r.st, (uint32_t)k, (uint64_t)k * 128u, 128, 0, 0, data, sizeof(data), k * 128.0 / SR);
+            rx_packet(&g_r.rx, (uint32_t)k, (uint64_t)k * 128u, 128, 0, 0, data, sizeof(data), k * 128.0 / SR);
             if (k % 4 != 3) continue;
-            receiver_callback(NULL, outp, 512, &g_r.st);
+            receiver_callback(NULL, outp, 512, &g_r.rx);
             for (int i = 0; i < 512; i++) {
                 int64_t v = a[i] >> 8;
                 if (prev > 0 && (v < prev || v > prev + 2)) bad++;
@@ -617,9 +659,43 @@ static void test_oversized_callback(void) {
             }
         }
         CHECK(prev > 0 && bad == 0);
-        CHECK(g_r.st.underruns == 0);
+        CHECK(g_r.rx.underruns == 0);
         rx_close(&g_r);
     }
+}
+
+/* Far more combinations than the tests above check, including extreme ones: only
+ * for comparing two builds. */
+static void trace_random_runs(int count, int part, int parts) {
+    static const int block[] = {8, 32, 64, 128, 240, 256, 480, 512, 1024, 2048};
+    uint64_t         seed    = 0x9E3779B97F4A7C15ull;
+#define PICK(n) ((int)(rnd() * (n)))
+#define REAL(max) (rnd() * (max))
+    for (int i = 0; i < count; i++) {
+        rng   = seed; /* every run reseeds it */
+        Sim s = {.jitter = 1 + PICK(8), .drift_comp = PICK(4) > 0, .seconds = 15};
+        s.tx_block = block[PICK(10)];
+        s.rx_block = PICK(2) ? s.tx_block : block[PICK(10)];
+        s.tx_ppm   = (REAL(2) - 1.0) * (PICK(8) == 0 ? 25000 : PICK(2) ? 3000 : 100);
+        s.phase    = REAL(0.005);
+        if (PICK(2)) s.net_jitter = PICK(2) ? 30e-6 : REAL(3e-3);
+        if (PICK(4) == 0) s.callback_burst = 2 + PICK(4);
+        if (PICK(3) == 0) s.loss = REAL(0.05);
+        if (PICK(4) == 0) s.tx_fec = s.rx_fec = 2 + PICK(15);
+        if (PICK(8) == 0) s.tx_fec = PICK(2) ? 0 : 2 + PICK(15);
+        s.drop_parity = PICK(8) == 0;
+        s.plc         = PICK(2);
+        if (PICK(4) == 0) s.outage_at = REAL(12), s.outage_len = REAL(1.5);
+        if (PICK(4) == 0) s.stall_at = REAL(12), s.stall_len = REAL(0.5), s.stall_every = PICK(2) * (1.0 + REAL(4));
+        if (PICK(6) == 0) s.restart_at = 1.0 + REAL(10), s.restart_pause = REAL(1), s.restart_deaf = REAL(0.5);
+        if (PICK(6) == 0) s.stray_at = 1.0 + REAL(10), s.stray_ahead = PICK(4000) - 1000;
+        if (PICK(8) == 0) s.rival_from = 1.0 + REAL(10);
+        if (PICK(3) == 0) s.dropout_len = REAL(0.1), *(PICK(2) ? &s.tx_dropout_at : &s.rx_dropout_at) = 1.0 + REAL(12);
+        seed = rng;
+        if (i % parts == part) run(s);
+    }
+#undef PICK
+#undef REAL
 }
 
 /* ---------------------------------------------------------------------- */
@@ -736,7 +812,25 @@ static void test_main_thread_answers_messages(void) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+    int part = 1, parts = 1;
+    if (argc >= 3 && strcmp(argv[1], "--trace") == 0) {
+        /* "2/4" after the file name: part 1 traces the tests, the others share
+         * the random runs. */
+        if (argc > 3 && (sscanf(argv[3], "%d/%d", &part, &parts) != 2 || part < 1 || part > parts || parts < 2)) {
+            return 1;
+        }
+        g_trace = fopen(argv[2], "w");
+        if (!g_trace) {
+            fprintf(stderr, "cannot write '%s'\n", argv[2]);
+            return 1;
+        }
+    }
+    if (part > 1) {
+        trace_random_runs(400, part - 2, parts - 1);
+        fclose(g_trace);
+        return 0;
+    }
     test_clean_stream();
     test_outage_keeps_latency();
     test_backlog_is_trimmed();
@@ -757,6 +851,10 @@ int main(void) {
 #ifdef _WIN32
     test_main_thread_answers_messages();
 #endif
+    if (g_trace) {
+        if (parts == 1) trace_random_runs(400, 0, 1);
+        fclose(g_trace);
+    }
     printf("stream tests: %d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

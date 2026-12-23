@@ -1,12 +1,13 @@
 /*
  * Deterministic unit tests for the portable parts of ULLLAS:
- * wire format, PCM packing, FEC, PLC, ring buffer and drift SRC.
+ * wire format, PCM packing, FEC, PLC, ring buffer, drift SRC and drift control.
  *
  * No audio hardware, sockets or OS audio APIs are touched, so this runs on
  * every OS in CI.
  */
 
 #include "config.h"
+#include "drift_ctl.h"
 #include "drift_src.h"
 #include "fec.h"
 #include "pcm_proto.h"
@@ -1226,6 +1227,224 @@ static void test_rate_estimator_dropouts(void) {
     CHECK(e.valid && fabs(e.rate - 1.0004) < 20e-6);
 }
 
+/* ---------------------------------------------------------------------- */
+/* Drift control                                                          */
+/* ---------------------------------------------------------------------- */
+
+/* A buffer for the controller to work on: a sender `ppm` too fast writes one
+ * block at a time, playback takes frames / ratio per block. */
+typedef struct {
+    DriftCtl c;
+    double   ppm;
+    int      block;
+    double   unc;             /* of both clock estimates; negative: none yet */
+    double   t, write, read;  /* s, frames */
+    uint64_t played;
+    double   want;
+    double   level;           /* true average before the block is taken */
+    double   level_min, level_max, dev_max; /* since plant_run() began; dev: |ratio - 1| */
+} Plant;
+
+static void plant_init(Plant *p, int sample_rate, int block, double ppm, double unc, double offset) {
+    memset(p, 0, sizeof(*p));
+    drift_ctl_init(&p->c, sample_rate, block);
+    p->block = block;
+    p->ppm   = ppm;
+    p->unc   = unc;
+    p->want  = 3.0 * block;
+    p->write = 1e6 + p->want + offset - block; /* plant_step() adds a block first */
+    p->read  = 1e6;
+}
+
+static double plant_step(Plant *p) {
+    double rate = p->c.sample_rate;
+    p->t += p->block / rate;
+    p->write += p->block * (1.0 + p->ppm * 1e-6);
+    p->played += (uint64_t)p->block;
+    p->level = p->write - p->read;
+
+    /* What is really there moves by one block around the average. */
+    double     there = (floor(p->write / p->block) + 0.5) * p->block - floor(p->read);
+    DriftInput in    = {.block  = {.now        = p->t,
+                                   .frames     = (size_t)p->block,
+                                   .level      = there > 0.0 ? (size_t)there : 0,
+                                   .want       = (size_t)p->want,
+                                   .tx_burst   = (size_t)p->block,
+                                   .rx_burst   = (size_t)p->block,
+                                   .skip_limit = (size_t)p->block * 2},
+                        .read   = (uint64_t)p->read,
+                        .tx     = {1.0 + p->ppm * 1e-6, p->unc, p->t, p->write},
+                        .rx     = {1.0, p->unc, p->t, (double)p->played},
+                        .played = p->played};
+    double     ratio = drift_ctl_step(&p->c, &in);
+    p->read += p->block / ratio;
+    return ratio;
+}
+
+static void plant_run(Plant *p, double seconds) {
+    p->level_min = 1e300;
+    p->level_max = -1e300;
+    p->dev_max   = 0.0;
+    for (double end = p->t + seconds; p->t < end;) {
+        double ratio = plant_step(p);
+        p->level_min = fmin(p->level_min, p->level);
+        p->level_max = fmax(p->level_max, p->level);
+        p->dev_max   = fmax(p->dev_max, fabs(ratio - 1.0));
+    }
+}
+
+#define ONE_CENT 0.000578
+
+/* Whatever the format, playback follows the sender's clock and holds the level. */
+static void test_drift_ctl_follows_clock(void) {
+    static const int    rates[]  = {8000, 44100, 48000, 192000};
+    static const int    blocks[] = {32, 128, 512, 4096};
+    static const double ppm[]    = {0, 20, -20, 300, -1500, 3000};
+    for (size_t r = 0; r < 4; r++) {
+        for (size_t b = 0; b < 4; b++) {
+            for (size_t k = 0; k < 6; k++) {
+                Plant p;
+                plant_init(&p, rates[r], blocks[b], ppm[k], 1.0, 0.0);
+                plant_run(&p, 60.0);
+                plant_run(&p, 10.0);
+                CHECK(fabs(p.c.ratio * (1.0 + ppm[k] * 1e-6) - 1.0) < 5e-6);
+                CHECK(fabs(p.level - p.want) < 2.0 + 0.05 * blocks[b]);
+                /* Identical clocks: bit-exact passthrough, not just close to it. */
+                if (ppm[k] == 0) CHECK(p.dev_max == 0.0);
+            }
+        }
+    }
+}
+
+/* A wrong level is corrected inaudibly (less than one cent) and without
+ * overshooting, which would cost cushion or add latency. */
+static void test_drift_ctl_corrects_level(void) {
+    static const int blocks[] = {64, 256, 1024};
+    for (size_t b = 0; b < 3; b++) {
+        double block = blocks[b];
+        for (int side = -1; side <= 1; side += 2) {
+            Plant p;
+            plant_init(&p, 48000, blocks[b], 0.0, 1.0, side * 0.5 * block);
+            plant_run(&p, 90.0);
+            CHECK(p.dev_max < ONE_CENT);
+            CHECK(fabs(p.level - p.want) < 0.12 * block);
+            if (side < 0) CHECK(p.level_max < p.want + 0.1 * block);
+            else CHECK(p.level_min > p.want - 0.1 * block);
+        }
+    }
+}
+
+/* Constant level: the correction as a function of the offset. */
+static double drift_ctl_response(double offset, double skip_limit) {
+    DriftCtl   c;
+    DriftInput in = {.block = {.frames = 480, .want = 2000, .level = (size_t)(2000.0 + offset),
+                               .skip_limit = (size_t)skip_limit},
+                     .tx = {.unc_ppm = -1.0}, .rx = {.unc_ppm = -1.0}};
+    drift_ctl_init(&c, 48000, 480);
+    for (int i = 0; i < 6000; i++) drift_ctl_step(&c, &in);
+    return (c.ratio - 1.0 - c.centre) * 48000.0; /* frames per second */
+}
+
+static void test_drift_ctl_trim_curve(void) {
+    CHECK(fabs(drift_ctl_response(0, 960)) < 1e-6);
+    /* A deficit counts from the first frame on, up to the pitch limit. */
+    CHECK(fabs(drift_ctl_response(-30, 960) - 10.0) < 0.01);
+    CHECK(fabs(drift_ctl_response(-480, 960) - 24.0) < 0.01);
+    /* A tenth of a block too much is ignored, then the same applies ... */
+    CHECK(fabs(drift_ctl_response(48, 960)) < 1e-6);
+    CHECK(fabs(drift_ctl_response(48 + 30, 960) + 10.0) < 0.01);
+    CHECK(fabs(drift_ctl_response(384, 960) + 24.0) < 0.01);
+    /* ... until it is more than packets and blocks can explain ... */
+    CHECK(fabs(drift_ctl_response(384 + 300, 960) + 100.0) < 0.01);
+    /* ... but no further than to the point where it is skipped anyway. */
+    CHECK(fabs(drift_ctl_response(960, 960) + 192.0) < 0.01);
+    CHECK(fabs(drift_ctl_response(5000, 960) + 192.0) < 0.01);
+}
+
+/* Clock estimates that cannot be trusted must not reach the pitch. */
+static void test_drift_ctl_ignores_bad_clocks(void) {
+    static const double unc[] = {-1.0, 60.0, 5000.0};
+    for (size_t i = 0; i < 3; i++) {
+        Plant p;
+        plant_init(&p, 48000, 128, 0.0, unc[i], 0.0);
+        for (int k = 0; k < 4000; k++) {
+            p.ppm = k % 2 ? 9000.0 : -9000.0; /* the estimates are nonsense, the average is right */
+            plant_step(&p);
+        }
+        CHECK(p.c.feed == 1.0);
+        CHECK(fabs(p.c.ratio - 1.0) < ONE_CENT);
+    }
+    /* Good ones are averaged over a quarter of a second, except for the first. */
+    Plant p;
+    plant_init(&p, 48000, 48, 100.0, 1.0, 0.0);
+    plant_step(&p);
+    CHECK(fabs((p.c.feed - 1.0) * 1e6 + 100.0) < 0.1);
+    p.ppm = 200.0;
+    plant_run(&p, 0.25);
+    CHECK(fabs((p.c.feed - 1.0) * 1e6 + 163.2) < 1.0);
+
+    /* The last good estimate stays in use while there is none. */
+    plant_init(&p, 48000, 128, 500.0, 1.0, 0.0);
+    plant_run(&p, 20.0);
+    p.unc = -1.0;
+    plant_run(&p, 20.0);
+    CHECK(fabs(p.c.feed * (1.0 + 500e-6) - 1.0) < 1e-6);
+    CHECK(fabs(p.level - p.want) < 64.0);
+
+    /* One that is impossible is not a clock difference either. */
+    plant_init(&p, 48000, 128, 50000.0, 1.0, 0.0);
+    plant_step(&p);
+    CHECK(p.c.feed == 1.0 && !p.c.feed_known);
+}
+
+/* The ratio never jumps and never leaves its range; after a time at the limit it
+ * comes back at once instead of having wound up. */
+static void test_drift_ctl_limits(void) {
+    Plant  p;
+    double last = 1.0, step_max = 0.0;
+    plant_init(&p, 48000, 1024, -19500.0, 1.0, -300.0); /* needs a ratio of 1.0199 just to hold the level */
+    for (int k = 0; k < 20 * 47; k++) {
+        double ratio = plant_step(&p);
+        step_max     = fmax(step_max, fabs(ratio - last));
+        CHECK(ratio <= 1.0 + DRIFT_MAX_RATIO_DEV && ratio >= 1.0 - DRIFT_MAX_RATIO_DEV);
+        last = ratio;
+    }
+    CHECK(step_max <= 0.01 * 1024 / 48000.0 * 1.000001); /* 1 % per second */
+    CHECK(last > 1.0 + DRIFT_MAX_RATIO_DEV - 1e-6);
+    CHECK(p.c.centre <= 5.0 / 48000.0);
+    double centre = p.c.centre;
+    plant_step(&p);
+    CHECK(p.c.centre == centre); /* pushing further would be pointless */
+
+    p.ppm = 0.0;
+    plant_run(&p, 5.0);
+    CHECK(fabs(p.c.ratio - 1.0) < 2.0 * ONE_CENT);
+}
+
+static void test_drift_ctl_events(void) {
+    Plant p;
+    plant_init(&p, 48000, 256, 800.0, 1.0, 0.0);
+    plant_run(&p, 30.0);
+    double feed = p.c.feed, level = p.c.level;
+
+    /* The buffer ran dry and was filled again: the clocks are still known, and the
+     * new level counts immediately. */
+    drift_ctl_pause(&p.c);
+    p.read -= 100.0;
+    plant_step(&p);
+    CHECK(fabs(p.c.feed - feed) < 1e-9);
+    CHECK(fabs(p.c.level - level - 100.0) < 1.0);
+
+    /* Skipped audio is gone at once, not when the average has noticed. */
+    p.read += 100.0;
+    drift_ctl_skipped(&p.c, 100);
+    CHECK(fabs(p.c.level - level) < 1.0);
+
+    /* Nothing of the old stream is left for a new one. */
+    drift_ctl_reset(&p.c);
+    CHECK(p.c.ratio == 1.0 && p.c.feed == 1.0 && p.c.centre == 0.0 && !p.c.level_known && !p.c.feed_known);
+}
+
 static void test_sample_from_float(void) {
     /* Clipped peaks must keep their sign. */
     CHECK(sample_from_float(1.0) == INT32_MAX);
@@ -1260,6 +1479,12 @@ int main(void) {
     test_burst_est();
     test_rate_estimator();
     test_rate_estimator_dropouts();
+    test_drift_ctl_follows_clock();
+    test_drift_ctl_corrects_level();
+    test_drift_ctl_trim_curve();
+    test_drift_ctl_ignores_bad_clocks();
+    test_drift_ctl_limits();
+    test_drift_ctl_events();
     test_sample_from_float();
 
     printf("unit tests: %d checks, %d failure(s)\n", g_checks, g_failures);

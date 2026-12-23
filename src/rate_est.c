@@ -351,5 +351,14 @@ void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal_rate) 
 }
 
 double rate_position(const RateEstimator *e, double t, double nominal_rate) {
-    return e->fit_f + (t - e->fit_t) * nominal_rate * e->rate;
+    ClockFix fix = rate_fix(e);
+    return clock_position(&fix, t, nominal_rate);
+}
+
+ClockFix rate_fix(const RateEstimator *e) {
+    return (ClockFix){e->rate, e->valid ? e->slope_unc_ppm : -1.0, e->fit_t, e->fit_f};
+}
+
+double clock_position(const ClockFix *c, double t, double nominal_rate) {
+    return c->pos + (t - c->t) * nominal_rate * c->rate;
 }

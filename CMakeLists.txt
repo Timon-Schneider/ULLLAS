@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(ulllas VERSION 2.0.18 LANGUAGES C CXX)
+project(ulllas VERSION 2.0.19 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -9,6 +9,14 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(CORE_SOURCES
     src/main.c
+    src/sender.c
+    src/receiver.c
+    src/rx_stream.c
+    src/tx_clock.c
+    src/jitter_buf.c
+    src/status.c
+    src/platform.c
+    src/audio.c
     src/config.c
     src/ringbuffer.c
     src/pcm_proto.c
@@ -17,6 +25,7 @@ set(CORE_SOURCES
     src/plc.c
     src/fec.c
     src/rt_thread.c
+    src/drift_ctl.c
     src/drift_src.c
     src/rate_est.c
 )
@@ -25,6 +34,14 @@ set(SOURCES ${CORE_SOURCES})
 
 set(HEADERS
     src/audio.h
+    src/stream.h
+    src/receiver.h
+    src/rx_stream.h
+    src/tx_clock.h
+    src/jitter_buf.h
+    src/status.h
+    src/platform.h
+    src/peak.h
     src/config.h
     src/network.h
     src/pcm_proto.h
@@ -40,6 +57,7 @@ set(HEADERS
     src/sample_conv.h
     src/asio_backend.h
     src/jack_backend.h
+    src/drift_ctl.h
     src/drift_src.h
 )
 
@@ -99,7 +117,7 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/Info.plist"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.ulllas.audio"
         MACOSX_BUNDLE_BUNDLE_NAME "ULLLAS"
-        MACOSX_BUNDLE_BUNDLE_VERSION "2.0.18"
+        MACOSX_BUNDLE_BUNDLE_VERSION "2.0.19"
     )
 endif()
 
@@ -148,7 +166,7 @@ endif()
 # ---------------------------------------------------------------------------
 # Test harness
 #
-# The test binary links the real main.c/network/DSP code but replaces the OS
+# The test binary links the real program, network and DSP code but replaces the OS
 # audio backend with a deterministic, file-based "null" backend.  This lets the
 # full sender -> network -> receiver pipeline run on headless CI machines and
 # inside network emulators without ASIO/CoreAudio/JACK hardware.
@@ -159,7 +177,7 @@ option(ULLLAS_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 if(ULLLAS_BUILD_TESTS)
     enable_testing()
 
-    add_executable(ulllas_test ${CORE_SOURCES} tests/test_backend.c)
+    add_executable(ulllas_test ${CORE_SOURCES} tests/test_backend.c tests/test_report.c)
     target_include_directories(ulllas_test PRIVATE src tests)
     target_compile_definitions(ulllas_test PRIVATE ULLLAS_TEST_BACKEND)
     target_link_libraries(ulllas_test PRIVATE Threads::Threads)
@@ -185,6 +203,7 @@ if(ULLLAS_BUILD_TESTS)
         src/pcm_proto.c
         src/fec.c
         src/plc.c
+        src/drift_ctl.c
         src/drift_src.c
         src/rate_est.c
     )
@@ -194,11 +213,12 @@ if(ULLLAS_BUILD_TESTS)
         target_compile_options(ulllas_unit PRIVATE -Wall -Wextra)
     endif()
 
-    # Includes main.c itself and runs it under a virtual clock.
+    # The real receiver under a virtual clock.
     set(STREAM_TEST_SOURCES ${CORE_SOURCES})
     list(REMOVE_ITEM STREAM_TEST_SOURCES src/main.c)
     add_executable(ulllas_stream_test tests/stream_tests.c ${STREAM_TEST_SOURCES})
     target_include_directories(ulllas_stream_test PRIVATE src)
+    target_compile_definitions(ulllas_stream_test PRIVATE ULLLAS_TEST_VIRTUAL_TIME)
     target_link_libraries(ulllas_stream_test PRIVATE Threads::Threads)
     if(WIN32)
         target_link_libraries(ulllas_stream_test PRIVATE ws2_32 winmm)

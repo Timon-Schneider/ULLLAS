@@ -8,8 +8,9 @@ deterministic WAV backend.
 ```
 tests/
 ├── test_backend.c          headless "null" AudioBackend (WAV in/out, paced clock)
-├── unit_tests.c            protocol/PCM/FEC/PLC/ring-buffer/SRC/clock-estimator unit tests
-├── stream_tests.c          whole receiver (main.c) under a virtual clock: outages, jitter, drift, bursts
+├── test_report.c           what the headless build reports: JSON counters, per-callback telemetry
+├── unit_tests.c            protocol/PCM/FEC/PLC/ring-buffer/SRC/clock-estimator/drift-control unit tests
+├── stream_tests.c          whole receiver (receiver.c) under a virtual clock: outages, jitter, drift, bursts
 ├── asio_backend_tests.cpp  ASIO backend against a scripted driver (Windows)
 ├── fuzz/fuzz_protocol.c    libFuzzer target for the portable packet/DSP code
 └── tools/
@@ -50,9 +51,24 @@ python3 tests/tools/run_suite.py --quick --out tests/out/latest
 ```
 
 `ctest --test-dir build` runs all C tests in about a second.  Timing-dependent
-receiver behaviour belongs in `stream_tests.c`: it includes the real `main.c`,
-replaces the clock and feeds packets directly, so minutes of streaming take
-milliseconds and give the same result every time.
+receiver behaviour belongs in `stream_tests.c`: it runs the real receiver
+(`receiver.c` and everything below it), replaces the clock and feeds packets
+directly, so minutes of streaming take milliseconds and give the same result
+every time.  The drift control (`drift_ctl.c`) is pure arithmetic and has its own
+tests against a simulated buffer in `unit_tests.c`.
+
+For a change that must not alter behaviour, compare the simulator's trace before
+and after.  It covers every output sample and the state after every callback, in
+all test scenarios plus 400 random ones:
+
+```bash
+./build/ulllas_stream_test --trace before.txt   # old build
+./build/ulllas_stream_test --trace after.txt    # new build
+cmp before.txt after.txt
+```
+
+Both builds have to come from the same compiler and options.  `--trace FILE 1/6`
+to `6/6` write the trace in parts that can run at the same time.
 
 The oracle self-tests prove that the analyzer is sensitive to known defects:
 

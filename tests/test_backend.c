@@ -7,7 +7,7 @@
  *   - records the receiver's output to a WAV file
  *   - calls the audio callback at the configured buffer/sample-rate cadence
  *
- * This means the real main.c sender/receiver loops, UDP code, jitter buffer,
+ * This means the real sender/receiver loops, UDP code, jitter buffer,
  * PLC, FEC and drift SRC all run unchanged on headless CI machines.
  *
  * Configuration is via environment variables so the production CLI and the

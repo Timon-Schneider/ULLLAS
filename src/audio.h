@@ -53,7 +53,9 @@ struct AudioBackend {
     int needs_restart;
 };
 
-AudioBackend *audio_backend_create(const char *backend_name);
+/* Both strings must outlive the backend. Returns NULL (after saying so) if this
+ * build has no such backend. */
+AudioBackend *audio_backend_create(const char *backend_name, const char *client_name);
 
 #ifdef __cplusplus
 }

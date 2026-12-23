@@ -57,6 +57,16 @@ void rate_add(RateEstimator *e, uint64_t frames, double t, double nominal_rate);
  * individual samples. Only meaningful while e->valid. */
 double rate_position(const RateEstimator *e, double t, double nominal_rate);
 
+/* A running clock in short: at time `t` it stood at frame `pos`, advancing
+ * `rate` times the nominal rate.  unc_ppm < 0: not known (yet). */
+typedef struct {
+    double rate, unc_ppm, t, pos;
+} ClockFix;
+
+ClockFix rate_fix(const RateEstimator *e);
+/* Where the clock stands at time `t`. */
+double clock_position(const ClockFix *c, double t, double nominal_rate);
+
 #ifdef __cplusplus
 }
 #endif

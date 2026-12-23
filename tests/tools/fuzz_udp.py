@@ -7,7 +7,7 @@ huge sequence jumps, duplicates, parity flags, bad channel counts, etc.  The
 receiver must stay alive and exit cleanly; a hang or crash is a failure.
 
 This complements libFuzzer (which fuzzes the pure functions in-process) by
-exercising the actual socket receive loop and main.c's packet handling.
+exercising the actual socket receive loop and rx_stream.c's packet handling.
 """
 
 from __future__ import annotations
