@@ -74,18 +74,50 @@ jobs:
         if: ${{ !cancelled() }}
         run: python -m unittest discover -s tests/tools -p "test_*.py" -v
 
-      - name: Full headless suite (Linux)
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: python tests/tools/ci_run.py --report tests/out/ci-full/report.md -- python tests/tools/run_suite.py --full --no-plots --out tests/out/ci-full
-
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-report-${{ runner.os }}
-          path: |
-            tests/out/ci
-            tests/out/ci-full
+          path: tests/out/ci
+          if-no-files-found: ignore
+
+  # The full matrix streams about 18 minutes of real-time audio.  It is spread
+  # over several runners, each still running one scenario at a time, so that
+  # the timing-sensitive gates are as reliable as in a single serial run.
+  full:
+    name: full suite ${{ matrix.shard }}/8
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python test dependencies
+        run: python -m pip install numpy scipy
+
+      # Compiler and CMake are part of the runner image; the headless test
+      # binary needs no JACK.
+      - name: Build
+        run: |
+          cmake -S . -B build -DULLLAS_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel --target ulllas_test
+
+      - name: Full headless suite
+        run: python tests/tools/ci_run.py --report tests/out/ci-full/report.md -- python tests/tools/run_suite.py --full --no-unit --no-plots --shard ${{ matrix.shard }}/8 --out tests/out/ci-full
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-full-${{ matrix.shard }}
+          path: tests/out/ci-full
           if-no-files-found: ignore
 
   fuzz:

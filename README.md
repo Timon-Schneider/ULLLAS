@@ -212,7 +212,7 @@ All calculations assume **48 kHz sample rate** and negligible LAN network latenc
 | Option | Latency impact |
 |---|---|
 | `--jitter N` | Adds `(N − default) × buffer` frames. Each increment of `--jitter` adds one buffer period (~2.67 ms at default 128, ~5.33 ms at 256) |
-| `--fec N` | Adds `(N + 1) × buffer` frames of FEC group delay on the receiver. E.g. `--fec 4` adds 5 × 128 = 640 frames (13.33 ms) at default buffer. With `--drift-comp`, only the 8-frame SRC history is added on top |
+| `--fec N` | Raises the jitter buffer to `(N + 1) × buffer` frames (`N × buffer` with `--jitter 1`) so that a lost packet can be recovered in time. E.g. `--fec 4` adds 5 × 128 = 640 frames (13.33 ms) at default buffer. With `--drift-comp`, only the 8-frame SRC history is added on top |
 | `--plc` | None. PLC holds the last frame and fades on loss — no additional buffering |
 | `--drift-comp` | See above. Adds filter history (8 frames) + filter group delay (3.5 frames) = ~0.24 ms at default 128-frame buffers |
 
@@ -519,8 +519,7 @@ cross-OS testing without a second PC.
 ### High latency / audio glitches
 - Reduce `--buffer` (try 64 or 96) for lower latency. On macOS, check if the device rounded your request.
 - Increase `--jitter` (1–8) on the receiver for fewer glitches on unreliable networks.
-- After an outage or a network stall the receiver returns to its configured latency by itself: buffered audio that has not been needed for 5 seconds is skipped with a short cross-fade.
-- With `--drift-comp`, a link that keeps using up the jitter buffer is allowed some extra latency instead of underrunning again and again. Raise `--jitter` if you prefer a fixed value.
+- How much is buffered is decided by `--jitter` alone. The receiver does not buffer more on a poor link, and after an outage or a network stall it drops the surplus and returns to the configured latency.
 - Use a wired Ethernet connection. Wi-Fi adds unpredictable jitter.
 - Close other applications using the audio driver.
 - On Linux, reduce the JACK server's buffer size via `qjackctl` or `jackd` settings.

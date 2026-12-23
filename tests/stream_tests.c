@@ -51,6 +51,7 @@ typedef struct {
     double loss;                      /* packet loss probability */
     double outage_at, outage_len;     /* nothing arrives */
     double stall_at, stall_len;       /* packets queue up, then arrive at once */
+    double stall_every;               /* repeat the stall */
     double restart_at, restart_pause; /* sender process restarts */
     double restart_deaf;              /* start of the new stream is not received */
     double stray_at;                  /* one packet from the future ... */
@@ -102,8 +103,7 @@ static void rx_open(Result *r, const Sim *s) {
     st->bit_depth          = 24;
     st->drift_comp_enabled = s->drift_comp;
     st->fec_enabled        = s->rx_fec > 0;
-    int packets            = s->rx_fec + 1 > s->jitter && s->rx_fec ? s->rx_fec + 1 : s->jitter;
-    st->jitter_target_frames  = packets * s->rx_block;
+    st->jitter_target_frames = (int)rx_jitter_packets(&r->cfg) * s->rx_block;
     int max_packet            = udp_compute_max_samples_per_packet(2, 24);
     st->unpack_scratch_frames = (size_t)(max_packet > s->rx_block ? max_packet : s->rx_block);
     st->unpack_scratch        = (int32_t *)calloc(st->unpack_scratch_frames * 2, sizeof(int32_t));
@@ -216,7 +216,10 @@ static void tx_next(Tx *t, Packet *p) {
         if (t->restarted && when < t->start + s->restart_deaf) continue;
         if (rnd() < s->loss || (s->drop_parity && p->parity)) continue;
         if (s->net_jitter > 0) when -= s->net_jitter * log(rnd() + 1e-12);
-        if (when >= s->stall_at && when < s->stall_at + s->stall_len) when = s->stall_at + s->stall_len;
+        if (s->stall_len > 0 && when >= s->stall_at) {
+            double since = s->stall_every > 0 ? fmod(when - s->stall_at, s->stall_every) : when - s->stall_at;
+            if (since < s->stall_len) when += s->stall_len - since;
+        }
         p->at      = when > t->last_at ? when : t->last_at + 1e-6;
         t->last_at = p->at;
         return;
@@ -354,6 +357,33 @@ static void test_backlog_is_trimmed(void) {
     }
 }
 
+/* How much to buffer is decided by --jitter alone: however bad the link is, the
+ * receiver must not keep extra latency to avoid the next underrun. */
+static void test_bad_link_never_adds_latency(void) {
+    for (int drift = 0; drift <= 1; drift++) {
+        for (int jitter = 1; jitter <= 3; jitter++) {
+            Sim base = {.tx_block = 128, .rx_block = 128, .jitter = jitter, .drift_comp = drift, .tx_ppm = 50,
+                        .seconds = 60};
+
+            Sim stalls         = base;
+            stalls.stall_at    = 2;
+            stalls.stall_len   = 0.040;
+            stalls.stall_every = 3;
+            Result *r          = run(stalls);
+            CHECK(r->st.underruns > 10); /* the stalls do exceed the cushion */
+            CHECK(r->latency_mean <= NOMINAL(128, jitter));
+
+            /* Random delays count as network latency (mean 1 ms = 48 frames).
+             * Without drift compensation a surplus of less than one block
+             * stays, since removing it takes an audible skip. */
+            Sim noisy        = base;
+            noisy.net_jitter = 1e-3;
+            r                = run(noisy);
+            CHECK(r->latency_mean <= NOMINAL(128, jitter) + 48 + (drift ? 0 : 128));
+        }
+    }
+}
+
 /* Without drift compensation a fast sender used to add latency without end. */
 static void test_uncompensated_drift_is_bounded(void) {
     Result *r = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 2, .tx_ppm = 200, .seconds = 120});
@@ -436,6 +466,12 @@ static void test_fec(void) {
         CHECK(r->st.underruns == 0);
         CHECK(r->latency_max <= NOMINAL(128, n + 1));
     }
+
+    /* --jitter 1 stays one packet less than --jitter 2. */
+    Result *r1 = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 1, .tx_fec = 4, .rx_fec = 4, .loss = 0.002,
+                           .seconds = 30});
+    CHECK(r1->st.total_recovered > 10 && r1->st.underruns == 0);
+    CHECK(r1->latency_max <= NOMINAL(128, 4));
 
     /* Buffer sizes differ: the FEC layout follows the sender's packets. */
     static const int sizes[][2] = {{128, 64}, {128, 192}, {240, 8}, {64, 240}};
@@ -572,6 +608,7 @@ int main(void) {
     test_clean_stream();
     test_outage_keeps_latency();
     test_backlog_is_trimmed();
+    test_bad_link_never_adds_latency();
     test_uncompensated_drift_is_bounded();
     test_stray_packet();
     test_second_sender_is_ignored();

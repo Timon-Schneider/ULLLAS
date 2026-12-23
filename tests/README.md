@@ -87,7 +87,8 @@ latency, multi-receiver fan-out, buffer soak diagnostics, more network
 profiles and restart tests.  `--repeat N` repeats the matrix for stress runs.
 Scenarios run in parallel (`--jobs N`, default depends on the CPU count; use
 `--jobs 1` for a serial run).  Every scenario has its own processes, ports and
-output directory.
+output directory.  `--shard K/N` runs one of N balanced parts of the matrix; CI
+uses it to spread the full matrix over several machines.
 `--no-plots` skips PNG generation for faster headless runs (the JSON/report
 metrics are unchanged).
 
@@ -366,5 +367,7 @@ devices still need a hardware smoke test.
 ## CI
 
 `.github/workflows/tests.yml` runs on pushes/PRs and can be triggered
-manually.  It uploads `tests/out/ci` (reports, WAVs, logs) even when a job
-fails, so the first thing to inspect is `report.md` and the scenario logs.
+manually.  The full Linux matrix is split over eight runners (`--shard K/8`),
+one scenario at a time on each.  Every job uploads its report directory
+(reports, WAVs, logs) even when it fails, so the first thing to inspect is
+`report.md` and the scenario logs.

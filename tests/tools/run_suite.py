@@ -1211,8 +1211,8 @@ def _telemetry_checks(sc: Scenario, m: dict[str, Any], reasons: list[str],
         return
     if require_target:
         expected_jitter = sc.jitter
-        if sc.fec > 0 and expected_jitter < sc.fec + 1:
-            expected_jitter = sc.fec + 1
+        if 0 < sc.fec >= expected_jitter:
+            expected_jitter = sc.fec - 1 + min(expected_jitter, 2)
         expected_target = expected_jitter * sc.buffer
         # Matches the tiny-buffer floor in run_receiver (DRIFT_SRC_TAPS + 2).
         if sc.drift_comp and expected_target < 18:
@@ -1661,6 +1661,36 @@ def evaluate(sc: Scenario, m: dict[str, Any], process_failures: list[str]) -> tu
 # Parallel execution
 # ---------------------------------------------------------------------------
 
+# compare_feature_pairs() looks at these together.
+COMPARED_PAIRS = [("wifi_fec4", "lossy_nofec"), ("wifi_plc", "wifi_no_plc"),
+                  ("clean_drift_comp_0ppm", "clean_multitone_24")]
+
+
+def select_shard(scenarios: list[Scenario], shard: str) -> list[Scenario]:
+    """Part K of N ("K/N") of the scenarios, balanced by running time.
+
+    CI spreads the matrix over several machines this way: more scenarios at a
+    time on one small hosted runner would disturb each other's timing.
+    """
+    k, _, n = shard.partition("/")
+    if not (k.isdigit() and n.isdigit() and 1 <= int(k) <= int(n)):
+        raise ValueError(f"--shard must look like 2/8, not {shard!r}")
+    partner = {b: a for a, b in COMPARED_PAIRS}
+    names = {s.name for s in scenarios}
+    units: dict[str, float] = {}
+    for s in scenarios:
+        head = partner[s.name] if partner.get(s.name) in names else s.name
+        units[head] = units.get(head, 0.0) + s.duration + 5.0 + 2.0 * (s.receivers - 1)
+    load = [0.0] * int(n)
+    chosen: set[str] = set()
+    for name in sorted(units, key=lambda u: (-units[u], u)):
+        i = load.index(min(load))
+        load[i] += units[name]
+        if i == int(k) - 1:
+            chosen.add(name)
+    return [s for s in scenarios if s.name in chosen
+            or (partner.get(s.name) in names and partner[s.name] in chosen)]
+
 def default_jobs() -> int:
     """Scenarios stream in real time and mostly wait, but their paced threads
     must be scheduled on time.  On Windows the test backend sleeps precisely;
@@ -1956,6 +1986,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--full", action="store_true", help="full matrix")
     ap.add_argument("--scenario", action="append", default=[],
                     help="run only this scenario name (repeatable)")
+    ap.add_argument("--shard", default="", metavar="K/N",
+                    help="run only part K of N of the matrix (for several CI machines)")
     ap.add_argument("--build", action="store_true", help="configure/build test targets first")
     ap.add_argument("--binary", default="", help="path to ulllas_test")
     ap.add_argument("--out", default=str(TESTS_DIR / "out" / "latest"))
@@ -1985,6 +2017,12 @@ def main(argv: list[str] | None = None) -> int:
         # Run the whole matrix.  Product defects are real test failures; they
         # are never excluded or downgraded by the runner.
         scenarios = all_scenarios
+    if args.shard:
+        try:
+            scenarios = select_shard(scenarios, args.shard)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
 
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

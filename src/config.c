@@ -88,7 +88,7 @@ static int parse_option_uint(const char *option, const char *value, unsigned lon
 
 void config_print_usage(const char *prog) {
     fprintf(stderr,
-            "ULLLAS - Ultra Low Latency LAN Audio Streamer v2.0.15\n\n"
+            "ULLLAS - Ultra Low Latency LAN Audio Streamer v2.0.16\n\n"
             "Usage: %s <mode> [options]\n\n"
             "Modes:\n"
             "  send     Capture local audio and stream to network\n"

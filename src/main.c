@@ -124,12 +124,12 @@ static double mono_seconds(void) {
 /* Consecutive socket errors (10 ms apart) before the receiver is rebuilt. */
 #define RX_MAX_SOCKET_ERRORS 100
 
-/* Latency trim: buffer that is never needed is pure delay.  Outages, bursts
- * and drifting clocks can leave far more audio buffered than configured.  The
- * lowest fill level is observed over this window, and only what stays above
- * the configured target throughout is removed.  On a link that stalls more
- * often than this, the stalls show up as dips and the extra cushion stays. */
-#define TRIM_WINDOW_S 5.0
+/* Latency trim: outages, bursts and drifting clocks can leave more audio
+ * buffered than configured.  If the average level over this window is too
+ * high, the surplus is skipped.  There is deliberately no exception for links
+ * that could use the extra cushion: how much to buffer is decided by --jitter,
+ * not by the program. */
+#define TRIM_WINDOW_S 1.0
 
 /* run_sender()/run_receiver(): the stream must be rebuilt. */
 #define RUN_RESTART 1
@@ -284,9 +284,8 @@ typedef struct {
     int drift_comp_enabled;
 
     /* Latency trim (audio callback). */
-    size_t   trim_min;      /* lowest level in the current window */
-    size_t   trim_prev_min; /* lowest level in the previous window */
-    double   trim_elapsed;
+    double   trim_sum;   /* of the level at each callback in the window */
+    uint64_t trim_count;
     BurstEst rx_burst;
     int32_t *fade_buf; /* 2 * src_buf_frames interleaved frames */
 
@@ -390,32 +389,25 @@ static void tx_clock_read(ReceiverState *st) {
 }
 
 static void rx_reset_trim(ReceiverState *st) {
-    st->trim_min      = SIZE_MAX;
-    st->trim_prev_min = SIZE_MAX;
-    st->trim_elapsed  = 0.0;
+    st->trim_sum   = 0.0;
+    st->trim_count = 0;
 }
 
-/* Returns how many frames of buffered audio are pure excess latency. */
-static size_t rx_excess_frames(ReceiverState *st, size_t level, size_t nframes) {
-    if (level < st->trim_min) st->trim_min = level;
-    st->trim_elapsed += (double)nframes / (double)st->sample_rate;
-    if (st->trim_elapsed < TRIM_WINDOW_S) return 0;
+/* Returns how many frames to skip because the average level is above `want`. */
+static size_t rx_surplus_frames(ReceiverState *st, size_t level, size_t want, size_t nframes) {
+    st->trim_sum += (double)level;
+    st->trim_count++;
+    if ((double)st->trim_count * (double)nframes < TRIM_WINDOW_S * (double)st->sample_rate) return 0;
 
-    size_t want = (size_t)st->jitter_target_frames + nframes;
-    /* One block, but at least 2 ms so that tiny buffers with drifting clocks
-     * are not cross-faded all the time.  Drift compensation removes small
-     * excess inaudibly by itself and only needs help with more. */
+    double average = st->trim_sum / (double)st->trim_count;
+    rx_reset_trim(st);
+    /* Skipping is audible, so tolerate less than one block (or 2 ms with tiny
+     * blocks); the level moves in whole packets anyway.  Drift compensation
+     * removes a surplus inaudibly and only needs help with a large one. */
     size_t limit = (size_t)st->sample_rate / 500u;
     if (limit < nframes) limit = nframes;
-    if (st->drift_comp_enabled) {
-        want += DRIFT_SRC_TAPS / 2 + 1;
-        limit *= 2;
-    }
-    size_t excess = st->trim_min >= want + limit ? st->trim_min - want : 0;
-    st->trim_prev_min = st->trim_min - excess;
-    st->trim_min      = SIZE_MAX;
-    st->trim_elapsed  = 0.0;
-    return excess;
+    if (st->drift_comp_enabled) limit *= 2;
+    return average >= (double)(want + limit) ? (size_t)(average - (double)want) : 0;
 }
 
 /* Read n <= src_buf_frames interleaved frames; with skip > 0, cross-fade from
@@ -467,6 +459,13 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
     size_t target_frames = (size_t)st->jitter_target_frames;
     size_t sawtooth      = (tx_burst > (size_t)nframes ? tx_burst - (size_t)nframes : 0) +
                       (rx_burst > (size_t)nframes ? rx_burst - (size_t)nframes : 0);
+    /* Average level before this callback takes its block.  Aiming at the
+     * pre-consume level keeps the retained delay at exactly the jitter target
+     * instead of an accidental extra packet.  With a sawtooth larger than the
+     * target the average has to be higher, or every trough would underrun;
+     * half of the configured cushion is then left at the trough. */
+    size_t want_level = target_frames + (size_t)nframes;
+    if (sawtooth > target_frames) want_level += (sawtooth - target_frames) / 2;
 
     st->audio_frames += (uint64_t)nframes;
     if (st->drift_comp_enabled) {
@@ -505,12 +504,13 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
         /* Prime the configured jitter target plus the first output block:
          * the callback immediately consumes one block.  After that first
          * callback the ring (plus SRC FIFO in drift mode) holds exactly the
-         * configured jitter target, regardless of drift mode.  A sawtooth
-         * larger than the target must be primed as well, or every trough
-         * would underrun. */
-        size_t start_frames = target_frames + (size_t)nframes;
-        if (sawtooth > target_frames) start_frames += sawtooth - target_frames / 2;
+         * configured jitter target, regardless of drift mode. */
+        size_t start_frames = want_level + sawtooth / 2; /* the peak right after an arrival */
         if (avail >= start_frames) {
+            /* After a stall, everything that was held up arrives at once.
+             * Nothing is playing yet, so drop the surplus right here. */
+            if (avail >= start_frames + (size_t)nframes) avail -= rb_skip(&st->rb, avail - start_frames);
+            rx_reset_trim(st);
             ATOMIC_STORE_INT(&st->started, 1);
         } else {
             for (int ch = 0; ch < st->channels; ch++) {
@@ -521,7 +521,7 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
     }
 
     size_t fifo = st->drift_comp_enabled ? drift_src_avail(&st->src) : 0;
-    size_t skip = rx_excess_frames(st, avail + fifo, (size_t)nframes);
+    size_t skip = rx_surplus_frames(st, avail + fifo, want_level, (size_t)nframes);
 
     if (st->drift_comp_enabled) {
         {
@@ -529,16 +529,7 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
             const double sample_rate = (double)st->sample_rate;
             double dt = (sample_rate > 0.0) ? ((double)nframes / sample_rate) : 0.0;
 
-            /* `avail` is measured before this callback consumes its output
-             * block, so the steady-state total includes the newly arrived
-             * packet on top of the configured jitter target.  Targeting the
-             * pre-consume level keeps the actual retained delay at exactly
-             * jitter_target_frames instead of an accidental extra packet.
-             * The controller regulates the average level; with a sawtooth
-             * larger than the target, that average has to be higher for the
-             * trough to keep half of the configured cushion. */
-            double target = (double)target_frames + (double)nframes;
-            if (sawtooth > target_frames) target += 0.5 * (double)(sawtooth - target_frames);
+            double target = (double)want_level;
             /* The SRC FIFO is part of the total buffered audio.  Looking at
              * the ring alone makes the controller think the buffer is always
              * empty, so it keeps raising the ratio and bends the pitch. */
@@ -547,6 +538,7 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
             tx_clock_read(st);
             int confident = st->tx_clock.unc_ppm >= 0.0 && st->tx_clock.unc_ppm < DRIFT_FEED_MAX_UNC_PPM &&
                             st->rx_rate.valid && st->rx_rate.slope_unc_ppm < DRIFT_FEED_MAX_UNC_PPM;
+            int phase_free = 0;
             if (confident) {
                 /* The level only changes in whole packets and depends on
                  * where the callback falls between two arrivals.  Replace it
@@ -558,11 +550,13 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
                 double level = write - late - read + 0.5 * (double)(rx_burst - (size_t)nframes);
                 /* Never trust it beyond what the packet grid can explain. */
                 double range = (double)(tx_burst + rx_burst);
-                if (fabs(level - buffered) <= range) buffered = level;
+                phase_free   = fabs(level - buffered) <= range;
+                if (phase_free) buffered = level;
             }
 
             if (!st->drift_ctrl_init) {
-                st->buf_smooth      = buffered;
+                /* Playback starts at the peak of the sawtooth. */
+                st->buf_smooth      = phase_free ? buffered : buffered - 0.5 * (double)sawtooth;
                 st->drift_ctrl_init = 1;
             }
 
@@ -609,12 +603,6 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
              * removes any remaining DC centre offset. */
             double raw_err = target - st->buf_smooth;
             double block = (double)st->buffer_size;
-            /* Excess fill is latency, but on a jittery link it also prevents
-             * underruns.  Only give it up if no recent dip reached into the
-             * configured cushion by more than half a block.  This cannot run
-             * away: a rising level lifts the dips out of the cushion. */
-            size_t low    = st->trim_min < st->trim_prev_min ? st->trim_min : st->trim_prev_min;
-            int    unused = (double)low >= target - 0.5 * (double)sawtooth - 0.5 * block;
             double kp = 1.0 / (sample_rate * DRIFT_P_TAU_S);
             double pterm;
             if (raw_err > 0.0) {
@@ -626,12 +614,9 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
             } else {
                 /* Drain gently, and firmly once the excess is more than the
                  * packet sawtooth can explain. */
-                pterm = 0.0;
-                if (unused) {
-                    double gentle = kp * (raw_err + DRIFT_BUF_TOLERANCE_FRAC * block);
-                    if (gentle < -DRIFT_P_MAX) gentle = -DRIFT_P_MAX;
-                    pterm = fmin(fmin(gentle, kp * (raw_err + DRIFT_BUF_DEADBAND_FRAC * block)), 0.0);
-                }
+                pterm = kp * (raw_err + DRIFT_BUF_TOLERANCE_FRAC * block);
+                if (pterm < -DRIFT_P_MAX) pterm = -DRIFT_P_MAX;
+                pterm = fmin(fmin(pterm, kp * (raw_err + DRIFT_BUF_DEADBAND_FRAC * block)), 0.0);
             }
 
             /* Slow leaky integral removes a DC centre offset left inside the
@@ -643,7 +628,7 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
             double ki     = DRIFT_CENTER_KI / (sample_rate * block);
             double offset = fmax(-DRIFT_BUF_DEADBAND_FRAC * block, fmin(DRIFT_BUF_DEADBAND_FRAC * block, raw_err));
             double inew = st->drift_center_i +
-                          ((raw_err > 0.0 || unused ? ki * offset : 0.0) - st->drift_center_i / DRIFT_CENTER_LEAK_S) * dt;
+                          (ki * offset - st->drift_center_i / DRIFT_CENTER_LEAK_S) * dt;
             if (inew > DRIFT_CENTER_MAX) inew = DRIFT_CENTER_MAX;
             if (inew < -DRIFT_CENTER_MAX) inew = -DRIFT_CENTER_MAX;
 
@@ -701,7 +686,6 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
              * slow drift trim to rebuild it over many seconds.  The clocks
              * have not changed, so the learned ratio is kept. */
             ATOMIC_STORE_INT(&st->started, 0);
-            st->trim_min = 0;
             drift_src_reset(&st->src);
             st->drift_ctrl_init = 0;
         }
@@ -729,7 +713,6 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
          * the configured jitter target before audio resumes. The user
          * chose this jitter size; we honor it consistently. */
         ATOMIC_STORE_INT(&st->started, 0);
-        st->trim_min = 0;
     }
 }
 
@@ -1131,6 +1114,16 @@ static int run_sender(Config *cfg) {
  *  Receiver main
  * ---------------------------------------------------------------------- */
 
+/* Packets to keep buffered.  With FEC a lost packet is rebuilt when the parity
+ * packet at the end of its group arrives, up to N-1 packets later; the buffer
+ * has to bridge that wait on top of --jitter, up to the documented N+1. */
+static unsigned rx_jitter_packets(const Config *cfg) {
+    unsigned jitter = cfg->jitter_packets;
+    unsigned group  = cfg->fec_group_size;
+    if (group == 0 || jitter > group) return jitter;
+    return group - 1 + (jitter < 2 ? jitter : 2);
+}
+
 static int run_receiver(Config *cfg) {
     ReceiverState st;
     int           result      = -1;
@@ -1169,15 +1162,8 @@ static int run_receiver(Config *cfg) {
         fprintf(stderr, "Warning: requested sample rate %u, driver uses %d\n", cfg->sample_rate, st.sample_rate);
     }
 
-    /* A lost packet is recovered when the parity packet at the end of its
-     * group arrives, up to N-1 packets later. The ring must bridge that wait
-     * plus some jitter. */
     {
-        unsigned int effective_jitter = cfg->jitter_packets;
-        if (cfg->fec_group_size > 0 && effective_jitter < cfg->fec_group_size + 1) {
-            effective_jitter = cfg->fec_group_size + 1;
-        }
-        st.jitter_target_frames = (int)effective_jitter * st.buffer_size;
+        st.jitter_target_frames = (int)rx_jitter_packets(cfg) * st.buffer_size;
         /* The SRC filter history is tiny (~0.3 ms) and lives inside the
          * configured jitter delay; it must not add another full packet of
          * playback latency.  Only tiny buffer sizes need a floor so the

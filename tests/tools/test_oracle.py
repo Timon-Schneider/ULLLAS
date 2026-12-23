@@ -310,5 +310,24 @@ class LatencyGuardSelfTests(unittest.TestCase):
         self.assertEqual(reasons, [])
 
 
+class ShardTests(unittest.TestCase):
+    def test_shards_cover_the_matrix_exactly_once(self) -> None:
+        full = rs.full_scenarios()
+        for n in (1, 3, 8):
+            shards = [rs.select_shard(full, f"{k}/{n}") for k in range(1, n + 1)]
+            names = sorted(s.name for shard in shards for s in shard)
+            self.assertEqual(names, sorted(s.name for s in full))
+            for a, b in rs.COMPARED_PAIRS:
+                for shard in shards:
+                    here = {s.name for s in shard}
+                    if {a, b} <= {s.name for s in full}:
+                        self.assertEqual(a in here, b in here)
+
+    def test_invalid_shard_is_rejected(self) -> None:
+        for bad in ("0/4", "5/4", "3", "a/b", "/"):
+            with self.assertRaises(ValueError):
+                rs.select_shard(rs.full_scenarios(), bad)
+
+
 if __name__ == "__main__":
     unittest.main()
