@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { SLOT_EMPTY = 0, SLOT_DATA, SLOT_PARITY, SLOT_RECOVERED };
+
 /* ---------- sender ---------- */
 
 int fec_tx_init(FecTxState *st, int group_size, size_t payload_size) {
@@ -48,11 +50,7 @@ const uint8_t *fec_tx_parity_buf(const FecTxState *st) {
     return st->xor_buf;
 }
 
-/* The accumulator must be zeroed before the next group. We reset it
- * eagerly inside fec_tx_on_data after the caller has consumed the
- * parity payload via fec_tx_parity_buf. The caller signals consumption
- * by calling this helper. */
-static void fec_tx_reset_after_emit(FecTxState *st) {
+void fec_tx_clear_after_emit(FecTxState *st) {
     memset(st->xor_buf, 0, st->payload_size);
 }
 
@@ -65,7 +63,8 @@ int fec_rx_init(FecRxState *st, int group_size, size_t payload_size) {
 
     st->group_size  = group_size;
     st->window_size = group_size + 1;
-    st->payload_size = payload_size;
+    st->payload_capacity = payload_size;
+    st->payload_size     = payload_size;
     st->payloads     = (uint8_t *)calloc((size_t)st->window_size, payload_size);
     st->slot_kind    = (uint8_t *)calloc((size_t)st->window_size, 1);
     st->slot_samples = (uint16_t *)calloc((size_t)st->window_size, sizeof(uint16_t));
@@ -73,13 +72,7 @@ int fec_rx_init(FecRxState *st, int group_size, size_t payload_size) {
         fec_rx_destroy(st);
         return -1;
     }
-    st->enabled      = 1;
-    st->head_seq     = 0;
-    st->head_idx     = 0;
-    st->head_off     = 0;
-    st->started      = 0;
-    st->max_seq_seen = 0;
-    st->have_max_seq = 0;
+    st->enabled = 1;
     return 0;
 }
 
@@ -98,83 +91,74 @@ void fec_rx_reset(FecRxState *st) {
     if (!st->enabled) return;
     memset(st->slot_kind, 0, (size_t)st->window_size);
     st->head_seq     = 0;
-    st->head_idx     = 0;
-    st->head_off     = 0;
+    st->next_off     = 0;
     st->started      = 0;
     st->max_seq_seen = 0;
     st->have_max_seq = 0;
+    st->expected_num_samples = 0;
 }
 
-static inline int slot_index(const FecRxState *st, int offset_from_head) {
-    int idx = st->head_idx + offset_from_head;
-    while (idx >= st->window_size) idx -= st->window_size;
-    return idx;
+int fec_rx_set_payload_size(FecRxState *st, size_t payload_size) {
+    if (!st->enabled || payload_size == 0 || payload_size > st->payload_capacity) return -1;
+    if (payload_size != st->payload_size) {
+        fec_rx_reset(st);
+        st->payload_size = payload_size;
+    }
+    return 0;
 }
 
-/* Flush slot at head_idx if data; advance head. */
-static void emit_head_slot(FecRxState *st, FecRxEmitCb emit, void *ud) {
-    int       idx  = st->head_idx;
-    uint8_t   kind = st->slot_kind[idx];
-    uint32_t  seq  = st->head_seq;
-    uint16_t  ns   = st->slot_samples[idx];
-    uint8_t  *pl   = st->payloads + (size_t)idx * st->payload_size;
+/* Align the window with the group containing `seq`. Nothing before this
+ * packet is expected, so it can be emitted without waiting for it. */
+static void arm_window(FecRxState *st, uint32_t seq, int is_parity) {
+    uint32_t off = is_parity ? (uint32_t)st->group_size : seq % (uint32_t)st->window_size;
+    memset(st->slot_kind, 0, (size_t)st->window_size);
+    st->head_seq = seq - off;
+    st->next_off = (int)off;
+    st->started  = 1;
+}
 
-    /* The last slot of each group is the parity position, not an audio
-     * packet.  Track the position within the group directly instead of
-     * using `seq % window_size`: the 32-bit sequence wrap is not aligned
-     * to the window for most group sizes, which used to misclassify the
-     * parity slot after UINT32_MAX. */
-    int parity_pos = (st->head_off == st->group_size);
+/* Hand data slot `next_off` to the caller; an empty slot counts as lost. */
+static void emit_next(FecRxState *st, FecRxEmitCb emit, void *ud) {
+    int      off  = st->next_off++;
+    uint8_t  kind = st->slot_kind[off];
+    uint32_t seq  = st->head_seq + (uint32_t)off;
 
-    if (kind == 1 || kind == 3) {
-        /* kind 3 = reconstructed from parity.  Propagate that to callers so
-         * receiver statistics can distinguish recovery from a normal packet. */
-        emit(seq, ns, pl, kind == 3, ud);
-    } else if (kind == 0 && !parity_pos) {
+    if (kind == SLOT_DATA || kind == SLOT_RECOVERED) {
+        emit(seq, st->slot_samples[off], st->payloads + (size_t)off * st->payload_size, kind == SLOT_RECOVERED, ud);
+    } else {
         st->unrecoverable_count++;
         emit(seq, st->expected_num_samples, NULL, 0, ud);
     }
-    /* parity slot (present or missing): nothing to emit */
-
-    st->slot_kind[idx] = 0;
-    st->head_idx       = (st->head_idx + 1) % st->window_size;
-    st->head_off       = (st->head_off + 1) % st->window_size;
-    st->head_seq++;
 }
 
+static void next_group(FecRxState *st) {
+    memset(st->slot_kind, 0, (size_t)st->window_size);
+    st->head_seq += (uint32_t)st->window_size;
+    st->next_off = 0;
+}
+
+/* If the parity packet is present and exactly one data slot is empty, rebuild
+ * it as the XOR of parity and all other data slots. */
 static void try_recover_group(FecRxState *st) {
-    /* The window holds N+1 slots: positions 0..N-1 are data, position N
-     * is parity. If the parity slot is populated and exactly one data
-     * slot is empty, recover it via XOR of all received data + parity. */
-    int parity_idx_off = st->group_size;
-    int parity_slot    = slot_index(st, parity_idx_off);
-    if (st->slot_kind[parity_slot] != 2) return;
+    if (st->slot_kind[st->group_size] != SLOT_PARITY) return;
 
-    int missing_off = -1;
-    int missing_count = 0;
+    int missing = -1;
     for (int i = 0; i < st->group_size; i++) {
-        int s = slot_index(st, i);
-        if (st->slot_kind[s] == 0) {
-            missing_off = i;
-            missing_count++;
-        }
+        if (st->slot_kind[i] != SLOT_EMPTY) continue;
+        if (missing >= 0) return;
+        missing = i;
     }
-    if (missing_count != 1) return;
+    if (missing < 0) return;
 
-    /* XOR all received data payloads with the parity payload into the
-     * missing slot's storage. */
-    int      target_idx  = slot_index(st, missing_off);
-    uint8_t *target      = st->payloads + (size_t)target_idx * st->payload_size;
-    uint8_t *parity      = st->payloads + (size_t)parity_slot * st->payload_size;
-    memcpy(target, parity, st->payload_size);
+    uint8_t *target = st->payloads + (size_t)missing * st->payload_size;
+    memcpy(target, st->payloads + (size_t)st->group_size * st->payload_size, st->payload_size);
     for (int i = 0; i < st->group_size; i++) {
-        if (i == missing_off) continue;
-        int            s   = slot_index(st, i);
-        const uint8_t *src = st->payloads + (size_t)s * st->payload_size;
+        if (i == missing) continue;
+        const uint8_t *src = st->payloads + (size_t)i * st->payload_size;
         for (size_t b = 0; b < st->payload_size; b++) target[b] ^= src[b];
     }
-    st->slot_kind[target_idx]    = 3;
-    st->slot_samples[target_idx] = st->expected_num_samples;
+    st->slot_kind[missing]    = SLOT_RECOVERED;
+    st->slot_samples[missing] = st->expected_num_samples;
     st->recovered_count++;
 }
 
@@ -186,132 +170,59 @@ void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_sa
      * count as lost, which is both safe and recoverable by FEC.  Without
      * this check the memcpy below would read past the caller's buffer for
      * malformed/truncated UDP packets. */
-    if (payload && payload_len < st->payload_size) return;
-
-    if (!st->have_max_seq || seq > st->max_seq_seen) {
-        st->max_seq_seen = seq;
-        st->have_max_seq = 1;
-    }
-
-    if (num_samples > 0 && st->expected_num_samples == 0) {
-        st->expected_num_samples = num_samples;
-    }
-
-    if (!st->started) {
-        /* Establish head_seq at the start of the group containing this
-         * packet so window alignment is well-defined.  If the first packet
-         * is a parity packet its position is known directly, independent of
-         * any sequence-wrap modulo alignment. */
-        uint32_t group_first = is_parity
-                                   ? (uint32_t)(seq - (uint32_t)st->group_size)
-                                   : (seq - (seq % (uint32_t)st->window_size));
-        st->head_seq         = group_first;
-        st->head_idx         = 0;
-        st->head_off         = 0;
-        memset(st->slot_kind, 0, (size_t)st->window_size);
-        st->started = 1;
-    }
+    if (!payload || payload_len < st->payload_size) return;
 
     /* Use signed 32-bit distances for sequence arithmetic.  A plain
      * `seq >= head + window` check wraps when the sequence is near UINT32_MAX
-     * and makes the advance loop run forever (libFuzzer found this). */
-    int32_t sdiff = (int32_t)(seq - st->head_seq);
-
-    /* Sender restart / large backwards jump: drop everything and re-arm. */
-    if (sdiff < -(int32_t)(st->window_size * 4)) {
+     * and makes the advance loop run forever (libFuzzer found this).
+     * A sender restart (large backwards jump) or a huge forward jump, which
+     * would advance the window millions of times, re-arms instead. */
+    int32_t sdiff = st->started ? (int32_t)(seq - st->head_seq) : 0;
+    if (sdiff < -(int32_t)(st->window_size * 4) || sdiff > (int32_t)(st->window_size * 4096)) {
         fec_rx_flush(st, emit, ud);
         fec_rx_reset(st);
-        uint32_t group_first = is_parity
-                                   ? (uint32_t)(seq - (uint32_t)st->group_size)
-                                   : (seq - (seq % (uint32_t)st->window_size));
-        st->head_seq         = group_first;
-        st->head_idx         = 0;
-        st->head_off         = 0;
-        st->started          = 1;
-        sdiff                = (int32_t)(seq - st->head_seq);
+        sdiff = 0;
     }
-
-    /* If incoming seq is older than head, it's a late duplicate - drop. */
+    /* Older than the window: a late duplicate. */
     if (sdiff < 0) return;
 
-    /* A huge forward jump would otherwise make the loop below advance the
-     * window billions of times.  Flush what we have and re-arm instead. */
-    if (sdiff > (int32_t)(st->window_size * 4096)) {
-        fec_rx_flush(st, emit, ud);
-        fec_rx_reset(st);
-        uint32_t group_first = is_parity
-                                   ? (uint32_t)(seq - (uint32_t)st->group_size)
-                                   : (seq - (seq % (uint32_t)st->window_size));
-        st->head_seq         = group_first;
-        st->head_idx         = 0;
-        st->head_off         = 0;
-        st->started          = 1;
-        sdiff                = (int32_t)(seq - st->head_seq);
+    if (!st->started) arm_window(st, seq, is_parity);
+    if (!st->have_max_seq || (int32_t)(seq - st->max_seq_seen) > 0) {
+        st->max_seq_seen = seq;
+        st->have_max_seq = 1;
     }
+    if (num_samples > 0) st->expected_num_samples = num_samples;
 
-    /* Advance window until the seq fits. Each advance may finalize an
-     * older group (attempt recovery, then emit). */
+    /* A packet of a later group bounds how long we wait: finalize every older
+     * group (attempt recovery, then emit the rest). */
     while ((int32_t)(seq - st->head_seq) >= (int32_t)st->window_size) {
         try_recover_group(st);
-        for (int i = 0; i < st->window_size; i++) emit_head_slot(st, emit, ud);
+        while (st->next_off < st->group_size) emit_next(st, emit, ud);
+        next_group(st);
     }
 
-    int offset = (int)(seq - st->head_seq);
-    int idx    = slot_index(st, offset);
-    if (st->slot_kind[idx] != 0) {
-        /* Duplicate (same seq seen twice). Ignore the second copy. */
-        return;
-    }
-    if (payload) {
-        memcpy(st->payloads + (size_t)idx * st->payload_size, payload, st->payload_size);
-    }
-    st->slot_samples[idx] = num_samples;
-    st->slot_kind[idx]    = is_parity ? 2 : 1;
+    int off = (int)(seq - st->head_seq);
+    if (st->slot_kind[off] != SLOT_EMPTY) return; /* duplicate */
+    memcpy(st->payloads + (size_t)off * st->payload_size, payload, st->payload_size);
+    st->slot_samples[off] = num_samples;
+    st->slot_kind[off]    = is_parity ? SLOT_PARITY : SLOT_DATA;
 
-    /* Do not flush merely because the parity packet arrived.  On a jittery
-     * network the parity can overtake the last data packet; flushing then
-     * would turn that harmless reorder into an unrecoverable loss.  Recover
-     * if possible, and emit only when every data slot in the group is
-     * present.  A packet from the next group (the while loop above) still
-     * bounds how long we wait. */
-    if (st->slot_kind[slot_index(st, st->group_size)] == 2) {
-        try_recover_group(st);
-    }
-    int complete = 1;
-    for (int i = 0; i < st->group_size; i++) {
-        if (st->slot_kind[slot_index(st, i)] == 0) {
-            complete = 0;
-            break;
-        }
-    }
-    if (complete) {
-        for (int i = 0; i < st->window_size; i++) emit_head_slot(st, emit, ud);
-    }
+    /* Emit everything that is in order right away; audio only waits when a
+     * packet in front of it is missing, and then only until it arrives late
+     * or the parity packet can rebuild it. */
+    try_recover_group(st);
+    while (st->next_off < st->group_size && st->slot_kind[st->next_off] != SLOT_EMPTY) emit_next(st, emit, ud);
 }
 
 void fec_rx_flush(FecRxState *st, FecRxEmitCb emit, void *ud) {
-    if (!st->enabled) return;
+    if (!st->enabled || !st->started) return;
     try_recover_group(st);
-    for (int i = 0; i < st->window_size; i++) {
-        /* On a normal shutdown the sender may stop in the middle of a
-         * group.  Emit only slots up to the highest sequence actually seen;
-         * the remaining slots were never sent and must not be counted as
-         * lost audio. */
-        if (st->have_max_seq && (int32_t)(st->head_seq - st->max_seq_seen) > 0) break;
-        emit_head_slot(st, emit, ud);
+    /* On a normal shutdown the sender may stop in the middle of a group.
+     * Emit only slots up to the highest sequence actually seen; the remaining
+     * slots were never sent and must not be counted as lost audio. */
+    while (st->next_off < st->group_size &&
+           (int32_t)(st->head_seq + (uint32_t)st->next_off - st->max_seq_seen) <= 0) {
+        emit_next(st, emit, ud);
     }
-}
-
-/* Expose to translation unit only - used by fec_tx_on_data when a parity
- * was returned to the caller. Keep it static, the public API will call
- * it from the inline `emitted` path. */
-static void fec_tx_clear_after_emit_(FecTxState *st) {
-    fec_tx_reset_after_emit(st);
-}
-
-/* The header advertised fec_tx_reset_after_emit indirectly. The
- * canonical contract: after the caller sends the parity, they must call
- * fec_tx_clear_after_emit which the udp_tx module wraps. */
-void fec_tx_clear_after_emit(FecTxState *st) {
-    fec_tx_clear_after_emit_(st);
+    next_group(st);
 }

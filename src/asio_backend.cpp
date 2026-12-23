@@ -1,4 +1,6 @@
 #include "asio_backend.h"
+#include "atomics.h"
+#include "sample_conv.h"
 
 #ifdef HAS_ASIO
 
@@ -31,6 +33,7 @@ struct AsioContext {
     int *in_sample_types;
     int *out_sample_types;
     HWND hwnd;
+    AudioBackend *backend;
 
     std::vector<int32_t *> in_bufs;
     std::vector<int32_t *> out_bufs;
@@ -40,9 +43,56 @@ struct AsioContext {
 
 static AsioContext *g_asio_ctx = NULL;
 
+/* Ask the main loop to close and reopen the driver.  The driver may call from
+ * any thread, and it must not be torn down from inside its own callback. */
+static void asio_request_restart(void) {
+    AsioContext *ctx = g_asio_ctx;
+    if (ctx && ctx->running.load()) ATOMIC_STORE_INT(&ctx->backend->needs_restart, 1);
+}
+
 static long asioMessage(long selector, long value, void *message, double *opt) {
-    (void)selector; (void)value; (void)message; (void)opt;
-    return 0;
+    (void)message; (void)opt;
+    switch (selector) {
+    case kAsioSelectorSupported:
+        return value == kAsioEngineVersion || value == kAsioResetRequest || value == kAsioResyncRequest ||
+               value == kAsioLatenciesChanged;
+    case kAsioEngineVersion:
+        return 2;
+    case kAsioResetRequest:
+        /* Buffer size or sample rate changed in the control panel, device
+         * re-plugged, ...: the driver is unusable until it is reopened. */
+        asio_request_restart();
+        return 1;
+    case kAsioResyncRequest:
+    case kAsioLatenciesChanged:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Drivers call this unconditionally, so it must not be left NULL. */
+static void asioSampleRateDidChange(ASIOSampleRate rate) {
+    AsioContext *ctx = g_asio_ctx;
+    if (ctx && rate > 0.0 && (rate < ctx->sampleRate - 1.0 || rate > ctx->sampleRate + 1.0)) asio_request_restart();
+}
+
+/* Significant bits of the right-aligned 32-bit formats; 32 for the plain one,
+ * 0 for formats that are not int32. */
+static int asio_int32_bits(int type) {
+    switch (type) {
+    case ASIOSTInt32LSB:   return 32;
+    case ASIOSTInt32LSB24: return 24;
+    case ASIOSTInt32LSB20: return 20;
+    case ASIOSTInt32LSB18: return 18;
+    case ASIOSTInt32LSB16: return 16;
+    default:               return 0;
+    }
+}
+
+static bool asio_type_supported(int type) {
+    return type == ASIOSTInt16LSB || type == ASIOSTInt24LSB || type == ASIOSTFloat32LSB ||
+           type == ASIOSTFloat64LSB || asio_int32_bits(type) != 0;
 }
 
 static void asio_process_buffers(long index) {
@@ -76,14 +126,21 @@ static void asio_process_buffers(long index) {
             break;
         case ASIOSTFloat32LSB:
             for (long j = 0; j < nframes; j++) {
-                float f = ((float *)src)[j];
-                if (f > 1.0f) f = 1.0f; else if (f < -1.0f) f = -1.0f;
-                dst[j] = (int32_t)(f * 2147483647.0f);
+                dst[j] = sample_from_float(((float *)src)[j]);
             }
             break;
-        default:
-            memcpy(dst, src, nframes * sizeof(int32_t));
+        case ASIOSTFloat64LSB:
+            for (long j = 0; j < nframes; j++) {
+                dst[j] = sample_from_float(((double *)src)[j]);
+            }
             break;
+        default: {
+            int shift = 32 - asio_int32_bits(ctx->in_sample_types[i]);
+            for (long j = 0; j < nframes; j++) {
+                dst[j] = (int32_t)(((uint32_t *)src)[j] << shift);
+            }
+            break;
+        }
         }
     }
 
@@ -131,9 +188,18 @@ static void asio_process_buffers(long index) {
                 ((float *)dst)[j] = f;
             }
             break;
-        default:
-            memcpy(dst, src, nframes * sizeof(int32_t));
+        case ASIOSTFloat64LSB:
+            for (long j = 0; j < nframes; j++) {
+                ((double *)dst)[j] = (double)src[j] / 2147483648.0;
+            }
             break;
+        default: {
+            int shift = 32 - asio_int32_bits(ctx->out_sample_types[i]);
+            for (long j = 0; j < nframes; j++) {
+                ((int32_t *)dst)[j] = src[j] >> shift;
+            }
+            break;
+        }
         }
     }
 
@@ -176,6 +242,7 @@ static int asio_init(AudioBackend *ab, const char *device_name,
     ctx->in_sample_types = nullptr;
     ctx->out_sample_types = nullptr;
     ctx->hwnd             = NULL;
+    ctx->backend          = ab;
     ab->ctx = ctx;
     g_asio_ctx = ctx;
 
@@ -211,13 +278,20 @@ static int asio_init(AudioBackend *ab, const char *device_name,
         for (int i = 0; i < driverCount; i++) {
             char name[128];
             if (asioDrivers->asioGetDriverName(i, name, sizeof(name)) == 0) {
-                if (strstr(name, device_name) != NULL) { driverIndex = i; break; }
+                /* An exact name wins over a driver that merely contains it. */
+                if (strcmp(name, device_name) == 0) { driverIndex = i; break; }
+                if (driverIndex < 0 && strstr(name, device_name) != NULL) driverIndex = i;
             }
         }
-        if (driverIndex < 0) driverIndex = 0;
+        if (driverIndex < 0) {
+            driverIndex = 0;
+            fprintf(stderr, "ASIO: Device '%s' not found, using the first driver\n", device_name);
+        }
     }
 
-    char driverNameBuf[128];
+    /* loadDriver() compares against names cut to 32 bytes; a longer buffer
+     * here would make drivers with long names impossible to load. */
+    char driverNameBuf[32];
     asioDrivers->asioGetDriverName(driverIndex, driverNameBuf, sizeof(driverNameBuf));
 
     if (!asioDrivers->loadDriver(driverNameBuf)) {
@@ -270,6 +344,10 @@ static int asio_init(AudioBackend *ab, const char *device_name,
         return -1;
     }
     ASIOSetSampleRate(ctx->sampleRate);
+    /* The device may be locked to another clock. Report what it really runs
+     * at instead of streaming with a wrong rate in every header. */
+    ASIOSampleRate actualRate = 0.0;
+    if (ASIOGetSampleRate(&actualRate) == ASE_OK && actualRate >= 1.0) ctx->sampleRate = actualRate;
 
     long longBufs = num_in_ch + num_out_ch;
     ctx->bufferInfos = new ASIOBufferInfo[longBufs];
@@ -291,16 +369,31 @@ static int asio_init(AudioBackend *ab, const char *device_name,
     ctx->callbacks.bufferSwitch         = asioBufferSwitch;
     ctx->callbacks.bufferSwitchTimeInfo = asioBufferSwitchTimeInfo;
     ctx->callbacks.asioMessage          = asioMessage;
+    ctx->callbacks.sampleRateDidChange  = asioSampleRateDidChange;
 
     long minSize = 0, maxSize = 0, preferredSize = 0, granularity = 0;
     ASIOGetBufferSize(&minSize, &maxSize, &preferredSize, &granularity);
-    if (buffer_size < (int)minSize) buffer_size = (int)minSize;
     if (buffer_size > (int)maxSize) buffer_size = (int)maxSize;
-    if (granularity > 0 && (buffer_size % granularity) != 0)
-        buffer_size = (int)((buffer_size / granularity) * granularity);
+    if (buffer_size < (int)minSize) buffer_size = (int)minSize;
+    if (granularity > 0) {
+        /* Valid sizes are min + k * granularity. */
+        buffer_size = (int)(minSize + (buffer_size - minSize) / granularity * granularity);
+    } else if (granularity < 0) {
+        /* -1: powers of two starting at min. */
+        long size = minSize > 0 ? minSize : 1;
+        while (size * 2 <= buffer_size) size *= 2;
+        buffer_size = (int)size;
+    }
     ctx->bufferSize = buffer_size;
 
-    if (ASIOCreateBuffers(ctx->bufferInfos, longBufs, ctx->bufferSize, &ctx->callbacks) != ASE_OK) {
+    ASIOError created = ASIOCreateBuffers(ctx->bufferInfos, longBufs, ctx->bufferSize, &ctx->callbacks);
+    if (created != ASE_OK && preferredSize > 0 && preferredSize != ctx->bufferSize) {
+        /* Some drivers only accept the size set in their control panel. */
+        ctx->bufferSize = preferredSize;
+        buffer_size     = (int)preferredSize;
+        created = ASIOCreateBuffers(ctx->bufferInfos, longBufs, ctx->bufferSize, &ctx->callbacks);
+    }
+    if (created != ASE_OK) {
         fprintf(stderr, "ASIO: CreateBuffers failed\n");
         ASIOExit(); asioDrivers->removeCurrentDriver();
         CoUninitialize(); if (ctx->hwnd) DestroyWindow(ctx->hwnd);
@@ -324,20 +417,22 @@ static int asio_init(AudioBackend *ab, const char *device_name,
         ctx->out_sample_types[i] = ctx->channelInfos[idx].type;
     }
 
-    if (num_out_ch > 0) {
-        for (int i = 0; i < num_out_ch; i++) {
-            const char *t = "?";
-            switch (ctx->out_sample_types[i]) {
-            case ASIOSTInt16LSB: t = "Int16LSB"; break;
-            case ASIOSTInt24LSB: t = "Int24LSB"; break;
-            case ASIOSTInt32LSB: t = "Int32LSB"; break;
-            case ASIOSTFloat32LSB: t = "Float32LSB"; break;
-            case ASIOSTInt32LSB24: t = "Int32LSB24"; break;
-            case ASIOSTInt32LSB20: t = "Int32LSB20"; break;
-            case ASIOSTInt32LSB18: t = "Int32LSB18"; break;
-            case ASIOSTInt32LSB16: t = "Int32LSB16"; break;
-            }
-        }
+    bool types_ok = true;
+    int  bad_type = 0;
+    for (int i = 0; i < longBufs; i++) {
+        int type = ctx->channelInfos[i].type;
+        if (!asio_type_supported(type)) { types_ok = false; bad_type = type; }
+    }
+    if (!types_ok) {
+        /* Copying e.g. big-endian samples verbatim would be full-scale noise. */
+        fprintf(stderr, "ASIO: Unsupported sample format %d\n", bad_type);
+        ASIODisposeBuffers();
+        ASIOExit(); asioDrivers->removeCurrentDriver();
+        CoUninitialize(); if (ctx->hwnd) DestroyWindow(ctx->hwnd);
+        delete[] ctx->bufferInfos; delete[] ctx->channelInfos;
+        delete[] ctx->in_sample_types; delete[] ctx->out_sample_types;
+        delete ctx; ab->ctx = NULL; g_asio_ctx = NULL;
+        return -1;
     }
 
     ctx->in_scratch.resize(num_in_ch * buffer_size);
@@ -353,7 +448,7 @@ static int asio_init(AudioBackend *ab, const char *device_name,
     ab->num_input_channels  = num_in_ch;
     ab->num_output_channels = num_out_ch;
     ab->buffer_size         = buffer_size;
-    ab->sample_rate         = sample_rate;
+    ab->sample_rate         = (unsigned int)(ctx->sampleRate + 0.5);
     return 0;
 }
 

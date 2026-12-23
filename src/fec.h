@@ -20,11 +20,11 @@ extern "C" {
  * must have the same payload size when FEC is on. The sender refuses
  * to start otherwise.
  *
- * On the receive side a sliding window of N+1 packets is maintained
- * before flushing to the ring buffer. This is what makes recovery
- * effective for audio: by the time a parity arrives, the data packets
- * it covers are still in the window and any single missing one can be
- * filled in. The cost is N+1 packets of added playback latency.
+ * On the receive side the packets of the current group are kept in a
+ * window. Data packets are passed on as soon as they are in order; only
+ * a missing packet holds back its successors, until the parity packet at
+ * the end of the group rebuilds it. The playback buffer has to bridge
+ * that wait, which costs up to N+1 packets of added playback latency.
  */
 
 #define FEC_MAX_GROUP 16
@@ -58,18 +58,17 @@ typedef struct {
     int      enabled;
     int      group_size;
     int      window_size; /* N+1 */
+    size_t   payload_capacity;
     size_t   payload_size;
-    uint16_t expected_num_samples; /* learned from first data packet */
+    uint16_t expected_num_samples; /* from the most recent packet */
 
-    /* Window ring: window_size slots. Each slot holds one packet's
-     * payload + metadata + a kind tag (data/parity/empty). */
-    uint8_t  *payloads;     /* window_size * payload_size */
-    uint8_t  *slot_kind;    /* 0=empty, 1=data, 2=parity */
+    /* One FEC group: slots 0..N-1 are data, slot N is parity. */
+    uint8_t  *payloads;     /* window_size * payload_capacity */
+    uint8_t  *slot_kind;    /* 0=empty, 1=data, 2=parity, 3=recovered */
     uint16_t *slot_samples; /* num_samples per slot */
 
-    uint32_t head_seq; /* seq of the oldest slot (slot 0) */
-    int      head_idx; /* slot index of head (rotates) */
-    int      head_off; /* offset of head within its FEC group (0..N) */
+    uint32_t head_seq; /* seq of slot 0 */
+    int      next_off; /* next data slot to emit (0..N) */
     int      started;  /* whether head_seq is meaningful yet */
     uint32_t max_seq_seen; /* highest seq observed, for a clean shutdown flush */
     int      have_max_seq;
@@ -78,12 +77,18 @@ typedef struct {
     uint64_t unrecoverable_count;
 } FecRxState;
 
+/* `payload_size` is the largest payload a slot can hold and the initial
+ * payload size of the stream. */
 int  fec_rx_init(FecRxState *st, int group_size, size_t payload_size);
 void fec_rx_destroy(FecRxState *st);
 
-/* Feed an incoming packet to the FEC receive logic. Any data packets
- * that become ready (because they're at the head of the window) are
- * emitted via `emit` in seq order. `emit` may also be called with
+/* Switch to a stream with another payload size (resets the window if it
+ * differs). Returns -1 if it exceeds the capacity given to fec_rx_init. */
+int fec_rx_set_payload_size(FecRxState *st, size_t payload_size);
+
+/* Feed an incoming packet to the FEC receive logic. Data packets are
+ * emitted via `emit` in seq order as soon as nothing before them is
+ * missing. `emit` may also be called with
  * NULL payload when a slot is irrecoverably lost (caller fills via
  * PLC). */
 void fec_rx_process(FecRxState *st, uint32_t seq, int is_parity, uint16_t num_samples, const uint8_t *payload,

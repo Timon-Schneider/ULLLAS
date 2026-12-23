@@ -70,7 +70,7 @@ def build_packet(rng: random.Random, seq: int, mode: str) -> bytes:
         # Plausible data packet.
         bits = rng.choice([16, 24, 32])
         ch = rng.choice([1, 2, 2, 2, 3, 8, 16])
-        samples = rng.choice([1, 8, 64, 128, 128, 256, 512, 1024])
+        samples = rng.choice([1, 8, 64, 128, 128, 240, 240, 256, 1024])
         return valid_packet(rng, seq, bits, ch, samples)
     if choice < 0.49:
         # Valid header with deliberately short/oversized payload.

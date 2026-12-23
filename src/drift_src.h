@@ -17,7 +17,7 @@ typedef struct {
     int     channels;
 
     /* Internal ring buffer */
-    int32_t *buf;           /* interleaved, FIFO-capacity frames */
+    int32_t *buf;           /* interleaved, FIFO capacity + TAPS mirrored frames */
     size_t   mask;          /* capacity - 1 */
     size_t   write_idx;     /* next write position in frames */
     size_t   avail;         /* frames available to read */

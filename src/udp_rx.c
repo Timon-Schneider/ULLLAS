@@ -105,6 +105,12 @@ int udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, con
     if (multicast && mcast_addr && mcast_addr[0] != '\0') {
         struct ip_mreq mreq;
         memset(&mreq, 0, sizeof(mreq));
+#ifdef IP_MULTICAST_ALL
+        /* Linux otherwise delivers every group any process on this host has
+         * joined on the same port. */
+        int all = 0;
+        setsockopt(rx->sock, IPPROTO_IP, IP_MULTICAST_ALL, &all, sizeof(all));
+#endif
         if (parse_ipv4(mcast_addr, &mreq.imr_multiaddr) != 0) {
             fprintf(stderr, "udp_receiver_init: invalid multicast address '%s'\n", mcast_addr);
             close_socket(rx->sock);
@@ -125,6 +131,7 @@ int udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, con
         if (setsockopt(rx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&mreq, sizeof(mreq)) < 0) {
             perror("setsockopt IP_ADD_MEMBERSHIP");
         }
+        rx->mreq = mreq;
     }
 
     /* Blocking socket with a short timeout. recv returns 0 on timeout
@@ -156,6 +163,12 @@ void udp_receiver_destroy(UdpReceiver *rx) {
     free(rx->packet_buf);
     rx->packet_buf = NULL;
     rx->running    = false;
+}
+
+void udp_receiver_rejoin(UdpReceiver *rx) {
+    if (!rx->running || rx->mreq.imr_multiaddr.s_addr == 0) return;
+    setsockopt(rx->sock, IPPROTO_IP, IP_DROP_MEMBERSHIP, (const char *)&rx->mreq, sizeof(rx->mreq));
+    setsockopt(rx->sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&rx->mreq, sizeof(rx->mreq));
 }
 
 int udp_receiver_recv(UdpReceiver *rx, PcmHeader *out_hdr, const uint8_t **out_payload, size_t *out_payload_len) {

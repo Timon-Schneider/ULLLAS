@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(ulllas VERSION 2.0.14 LANGUAGES C CXX)
+project(ulllas VERSION 2.0.15 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -18,6 +18,7 @@ set(CORE_SOURCES
     src/fec.c
     src/rt_thread.c
     src/drift_src.c
+    src/rate_est.c
 )
 
 set(SOURCES ${CORE_SOURCES})
@@ -32,6 +33,11 @@ set(HEADERS
     src/ringbuffer.h
     src/rt_thread.h
     src/udp_chunk.h
+    src/atomics.h
+    src/burst_est.h
+    src/rate_est.h
+    src/rx_seq.h
+    src/sample_conv.h
     src/asio_backend.h
     src/jack_backend.h
     src/drift_src.h
@@ -93,7 +99,7 @@ if(APPLE)
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/Info.plist"
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.ulllas.audio"
         MACOSX_BUNDLE_BUNDLE_NAME "ULLLAS"
-        MACOSX_BUNDLE_BUNDLE_VERSION "2.0.14"
+        MACOSX_BUNDLE_BUNDLE_VERSION "2.0.15"
     )
 endif()
 
@@ -180,6 +186,7 @@ if(ULLLAS_BUILD_TESTS)
         src/fec.c
         src/plc.c
         src/drift_src.c
+        src/rate_est.c
     )
     target_include_directories(ulllas_unit PRIVATE src tests)
     if(NOT MSVC)
@@ -187,7 +194,41 @@ if(ULLLAS_BUILD_TESTS)
         target_compile_options(ulllas_unit PRIVATE -Wall -Wextra)
     endif()
 
+    # Includes main.c itself and runs it under a virtual clock.
+    set(STREAM_TEST_SOURCES ${CORE_SOURCES})
+    list(REMOVE_ITEM STREAM_TEST_SOURCES src/main.c)
+    add_executable(ulllas_stream_test tests/stream_tests.c ${STREAM_TEST_SOURCES})
+    target_include_directories(ulllas_stream_test PRIVATE src)
+    target_link_libraries(ulllas_stream_test PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(ulllas_stream_test PRIVATE ws2_32 winmm)
+        if(NOT MSVC)
+            target_link_options(ulllas_stream_test PRIVATE -static)
+        endif()
+    else()
+        target_link_libraries(ulllas_stream_test PRIVATE m)
+        if(NOT APPLE)
+            target_compile_definitions(ulllas_stream_test PRIVATE _GNU_SOURCE)
+        endif()
+    endif()
+    if(NOT MSVC)
+        target_compile_options(ulllas_stream_test PRIVATE -Wall -Wextra)
+    endif()
+
     add_test(NAME ulllas_unit COMMAND ulllas_unit)
+    add_test(NAME ulllas_stream COMMAND ulllas_stream_test)
+
+    if(WIN32 AND "HAS_ASIO" IN_LIST ULLLAS_BACKEND_DEFS)
+        # The real backend against a scripted driver.
+        add_executable(ulllas_asio_test tests/asio_backend_tests.cpp src/asio_backend.cpp)
+        target_include_directories(ulllas_asio_test PRIVATE src asio)
+        target_compile_definitions(ulllas_asio_test PRIVATE HAS_ASIO)
+        target_link_libraries(ulllas_asio_test PRIVATE ole32)
+        if(NOT MSVC)
+            target_link_options(ulllas_asio_test PRIVATE -static)
+        endif()
+        add_test(NAME ulllas_asio COMMAND ulllas_asio_test)
+    endif()
 
     if(ULLLAS_BUILD_FUZZERS)
         if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")

@@ -1,4 +1,5 @@
 #include "coreaudio_backend.h"
+#include "sample_conv.h"
 
 #ifdef HAS_COREAUDIO
 
@@ -115,10 +116,7 @@ static OSStatus input_callback_proc(void *inRefCon,
         float   *src = (float *)ctx->input_buf_list->mBuffers[physical].mData;
         int32_t *dst = ctx->int32_ptr_scratch[ch];
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            float f = src[i];
-            if (f > 1.0f) f = 1.0f;
-            if (f < -1.0f) f = -1.0f;
-            dst[i] = (int32_t)(f * 2147483647.0f);
+            dst[i] = sample_from_float(src[i]);
         }
     }
 
@@ -145,6 +143,13 @@ static OSStatus render_callback_proc(void *inRefCon,
         return noErr;
     }
 
+    if ((int)inNumberFrames > ctx->max_scratch_frames) {
+        /* Only the clamped part is rendered below; the rest must be silence,
+         * not whatever the buffers contain. */
+        for (UInt32 i = 0; i < ioData->mNumberBuffers; i++) {
+            memset(ioData->mBuffers[i].mData, 0, ioData->mBuffers[i].mDataByteSize);
+        }
+    }
     inNumberFrames = clamp_frames(ctx, inNumberFrames);
 
     ctx->user_callback(NULL, ctx->int32_ptr_scratch, (int)inNumberFrames, ctx->user_data);

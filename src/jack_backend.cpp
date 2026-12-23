@@ -1,9 +1,13 @@
 #include "jack_backend.h"
+#include "atomics.h"
+#include "sample_conv.h"
 
 #ifdef HAS_JACK
 
 #include <jack/jack.h>
+#include <algorithm>
 #include <chrono>
+#include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +39,8 @@ struct JackContext {
     int32_t *out_scratch;    /* num_out_ch * buffer_size */
     int32_t **in_ptrs;       /* num_in_ch entries */
     int32_t **out_ptrs;      /* num_out_ch entries */
+    std::vector<float *> in_ports_buf;
+    std::vector<float *> out_ports_buf;
 };
 
 static int jack_process_cb(jack_nframes_t nframes, void *arg) {
@@ -42,43 +48,30 @@ static int jack_process_cb(jack_nframes_t nframes, void *arg) {
     int nc_in  = ctx->num_in_ch;
     int nc_out = ctx->num_out_ch;
 
-    /* Pre-allocation only covers buffer_size frames; on the rare event
-     * that the server changes its buffer size larger than what we
-     * reserved, fall back to the closest safe size. (The new pcm/rb
-     * stack tolerates short reads.) */
-    if ((int)nframes > ctx->buffer_size) nframes = (jack_nframes_t)ctx->buffer_size;
+    for (int i = 0; i < nc_in; i++)
+        ctx->in_ports_buf[i] = (float *)jack_port_get_buffer(ctx->in_ports[i], nframes);
+    for (int i = 0; i < nc_out; i++)
+        ctx->out_ports_buf[i] = (float *)jack_port_get_buffer(ctx->out_ports[i], nframes);
 
-    for (int i = 0; i < nc_in; i++) {
-        jack_default_audio_sample_t *src =
-            (jack_default_audio_sample_t *)jack_port_get_buffer(ctx->in_ports[i], nframes);
-        int32_t *dst = ctx->in_scratch + (size_t)i * (size_t)ctx->buffer_size;
-        ctx->in_ptrs[i] = dst;
-        for (jack_nframes_t j = 0; j < nframes; j++) {
-            float f = src[j];
-            if (f > 1.0f) f = 1.0f;
-            if (f < -1.0f) f = -1.0f;
-            dst[j] = (int32_t)(f * 2147483647.0f);
+    /* The scratch buffers hold the buffer size at init. If the server has
+     * switched to a larger one since, work through it in pieces instead of
+     * dropping the rest of every period. */
+    for (jack_nframes_t off = 0; off < nframes; off += (jack_nframes_t)ctx->buffer_size) {
+        jack_nframes_t n = std::min(nframes - off, (jack_nframes_t)ctx->buffer_size);
+
+        for (int i = 0; i < nc_in; i++) {
+            const float *src = ctx->in_ports_buf[i] + off;
+            int32_t *dst = ctx->in_ptrs[i];
+            for (jack_nframes_t j = 0; j < n; j++) dst[j] = sample_from_float(src[j]);
         }
-    }
 
-    if (nc_out > 0) {
-        memset(ctx->out_scratch, 0, (size_t)nc_out * (size_t)ctx->buffer_size * sizeof(int32_t));
-        for (int i = 0; i < nc_out; i++) {
-            ctx->out_ptrs[i] = ctx->out_scratch + (size_t)i * (size_t)ctx->buffer_size;
-        }
-    }
-
-    if (ctx->user_callback) {
         ctx->user_callback(nc_in > 0 ? (const int32_t * const *)ctx->in_ptrs : NULL,
-                           nc_out > 0 ? ctx->out_ptrs : NULL, (int)nframes, ctx->user_data);
-    }
+                           nc_out > 0 ? ctx->out_ptrs : NULL, (int)n, ctx->user_data);
 
-    for (int i = 0; i < nc_out; i++) {
-        jack_default_audio_sample_t *dst =
-            (jack_default_audio_sample_t *)jack_port_get_buffer(ctx->out_ports[i], nframes);
-        int32_t *src = ctx->out_ptrs[i];
-        for (jack_nframes_t j = 0; j < nframes; j++) {
-            dst[j] = (float)src[j] / 2147483648.0f;
+        for (int i = 0; i < nc_out; i++) {
+            float *dst = ctx->out_ports_buf[i] + off;
+            const int32_t *src = ctx->out_ptrs[i];
+            for (jack_nframes_t j = 0; j < n; j++) dst[j] = (float)src[j] / 2147483648.0f;
         }
     }
 
@@ -92,8 +85,8 @@ static int jack_srate_cb(jack_nframes_t nframes, void *arg) {
 }
 
 static void jack_shutdown_cb(void *arg) {
-    (void)arg;
     fprintf(stderr, "JACK: server shutdown\n");
+    ATOMIC_STORE_INT(&((AudioBackend *)arg)->needs_restart, 1);
 }
 
 static int jack_init(AudioBackend *ab, const char *device_name,
@@ -171,7 +164,7 @@ static int jack_init(AudioBackend *ab, const char *device_name,
 
     jack_set_process_callback(ctx->client, jack_process_cb, ctx);
     jack_set_sample_rate_callback(ctx->client, jack_srate_cb, ctx);
-    jack_on_shutdown(ctx->client, jack_shutdown_cb, NULL);
+    jack_on_shutdown(ctx->client, jack_shutdown_cb, ab);
 
     char port_name[64];
     for (int i = 0; i < num_in_ch; i++) {
@@ -235,6 +228,12 @@ static int jack_init(AudioBackend *ab, const char *device_name,
             return -1;
         }
     }
+    for (int i = 0; i < num_in_ch; i++)
+        ctx->in_ptrs[i] = ctx->in_scratch + (size_t)i * (size_t)ctx->buffer_size;
+    for (int i = 0; i < num_out_ch; i++)
+        ctx->out_ptrs[i] = ctx->out_scratch + (size_t)i * (size_t)ctx->buffer_size;
+    ctx->in_ports_buf.resize((size_t)(num_in_ch > 0 ? num_in_ch : 0));
+    ctx->out_ports_buf.resize((size_t)(num_out_ch > 0 ? num_out_ch : 0));
 
     return 0;
 }

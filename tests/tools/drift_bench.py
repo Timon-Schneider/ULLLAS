@@ -32,7 +32,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from gen_signals import write_probe  # noqa: E402
-from run_suite import Scenario, run_scenario  # noqa: E402
+from run_suite import Scenario, default_jobs, run_all  # noqa: E402
 
 
 def bench_scenarios() -> list[Scenario]:
@@ -185,6 +185,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True, help="output directory")
     ap.add_argument("--scenario", action="append", default=[],
                     help="run only matching scenario name(s) (repeatable)")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="scenarios to run at the same time (default: see run_suite.py)")
     args = ap.parse_args(argv)
 
     bin_path = Path(args.binary).resolve()
@@ -206,8 +208,8 @@ def main(argv: list[str] | None = None) -> int:
 
     report: dict[str, Any] = {"binary": str(bin_path), "scenarios": []}
     failed = 0
-    for sc in scenarios:
-        m = run_scenario(bin_path, sc, out_dir, ref, tones)
+    jobs = args.jobs if args.jobs > 0 else default_jobs()
+    for sc, m in zip(scenarios, run_all(bin_path, scenarios, out_dir, ref, tones, jobs)):
         bm = bench_metrics(m, out_dir / sc.name, sc)
         bm["name"] = sc.name
         bm["duration_s"] = sc.duration

@@ -77,6 +77,8 @@ typedef struct {
     int sample_rate;
     int max_samples_per_packet;
 
+    struct ip_mreq mreq; /* multicast membership; group 0.0.0.0 = none */
+
     bool running;
 } UdpReceiver;
 
@@ -86,19 +88,21 @@ void udp_sender_destroy(UdpSender *tx);
 
 /* Pack and send one audio block. Splits into multiple MTU-sized packets
  * if needed. Safe to call from a real-time audio callback. Returns
- * 0 on success, -1 on hard error. EWOULDBLOCK is silently dropped and
- * counted as a send error (not -1).
+ * 0 on success, -1 on bad arguments. Packets the network refuses are
+ * counted as send errors.
  *
- * NOTE: when FEC is enabled the implementation rejects calls where
- * `samples` exceeds max_samples_per_packet, because FEC requires all
- * data packets to be the same size. The sender init catches this case
- * up front, so a properly configured caller never trips it. */
+ * With FEC every packet carries the payload size fixed at init (one audio
+ * buffer); longer blocks are split and shorter ones padded. */
 int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int channels_count, int samples);
 
 int  udp_receiver_init(UdpReceiver *rx, const char *bind_addr, uint16_t port, const char *mcast_addr,
                        const char *iface_addr, bool multicast, int sample_rate, int channels, int bit_depth,
                        int max_samples_per_packet);
 void udp_receiver_destroy(UdpReceiver *rx);
+
+/* Leave and re-join the multicast group (no-op for unicast). Repairs a join
+ * that failed at startup or was forgotten by a switch or a re-plugged NIC. */
+void udp_receiver_rejoin(UdpReceiver *rx);
 
 /* Receive one packet. Returns:
  *   >0  = success; out_hdr is filled and out_payload / out_payload_len

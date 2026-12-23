@@ -25,6 +25,10 @@
  *   ULLLAS_TEST_MARKER_EVENTS    sender click wall-clock event log
  *   ULLLAS_TEST_JITTER_MS    extra callback delay added with probability ...
  *   ULLLAS_TEST_JITTER_PROB  ... this probability per callback (0..1)
+ *   ULLLAS_TEST_CALLBACK_BURST  run N callbacks back-to-back every N periods
+ *                            (software ASIO engines with a larger inner buffer)
+ *   ULLLAS_TEST_RESTART_AT   seconds until the backend asks once for a re-init
+ *                            (ASIO reset request, JACK server restart)
  *   ULLLAS_TEST_RX_TIMESTAMP_JITTER_MS/PROB  deterministic timestamp jitter
  *   ULLLAS_TEST_SEED         deterministic jitter seed
  *   ULLLAS_TEST_VERBOSE      print one JSON summary line at finish
@@ -126,6 +130,8 @@ typedef struct {
     double        jitter_ms;
     double        jitter_prob;
     unsigned int  rng;
+    int           burst;
+    double        restart_at;
     double        start_time;
     double        next_time;
 
@@ -146,6 +152,7 @@ typedef struct {
 } TestBackend;
 
 static volatile int g_test_done = 0;
+static int          g_restart_done = 0; /* the simulated reset happens once per process */
 
 int test_backend_should_stop(void) {
     return g_test_done;
@@ -222,11 +229,33 @@ static uint64_t seconds_to_mach_ticks(double seconds) {
 }
 #endif
 
+#ifdef _WIN32
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+/* Sub-millisecond sleep. Spinning through every 2.7 ms period instead would
+ * occupy two cores per scenario at time-critical priority and starve the
+ * network emulators of scenarios running in parallel. */
+static int precise_sleep(double seconds) {
+    static HANDLE timer = NULL; /* only used by the backend thread */
+    static int    tried = 0;
+    if (!tried) {
+        tried = 1;
+        timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)(seconds * 1e7);
+    if (!timer || !SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) return 0;
+    return WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0;
+}
+#endif
+
 static void sleep_until(double deadline) {
     for (;;) {
         double remaining = deadline - now_seconds();
         if (remaining <= 0.0) return;
 #ifdef _WIN32
+        if (remaining > 0.0008 && precise_sleep(remaining - 0.0006)) continue;
         if (remaining > 0.003) {
             Sleep((DWORD)((remaining - 0.001) * 1000.0));
         } else if (remaining > 0.0002) {
@@ -661,7 +690,14 @@ static void backend_thread(TestBackend *tb) {
         if (work > tb->busy_max_s) tb->busy_max_s = work;
         tb->callbacks++;
 
-        tb->next_time += tb->period * scale;
+        if (tb->burst <= 1 || tb->callbacks % (uint64_t)tb->burst == 0)
+            tb->next_time += tb->period * scale * (tb->burst > 1 ? tb->burst : 1);
+
+        if (tb->restart_at > 0.0 && now - tb->start_time >= tb->restart_at) {
+            tb->restart_at = 0.0;
+            g_restart_done = 1;
+            tb->ab.needs_restart = 1;
+        }
 
         if (tb->jitter_prob > 0.0 && tb->jitter_ms > 0.0) {
             double r = (double)(rng_next(tb) & 0xFFFFFFu) / (double)0x1000000u;
@@ -677,7 +713,7 @@ static void backend_thread(TestBackend *tb) {
     tb->wall_end = now_seconds();
     tb->running  = 0;
     tb->finished = 1;
-    g_test_done  = 1;
+    if (!tb->ab.needs_restart) g_test_done = 1; /* else main() is about to re-init us */
 }
 
 #ifdef _WIN32
@@ -766,6 +802,11 @@ static int test_init(AudioBackend *ab, const char *device_name, unsigned int sam
     if (tb->jitter_ms < 0.0) tb->jitter_ms = 0.0;
     if (tb->jitter_prob < 0.0) tb->jitter_prob = 0.0;
     if (tb->jitter_prob > 1.0) tb->jitter_prob = 1.0;
+
+    const char *burst = getenv("ULLLAS_TEST_CALLBACK_BURST");
+    tb->burst         = burst && *burst ? atoi(burst) : 1;
+    const char *restart = getenv("ULLLAS_TEST_RESTART_AT");
+    tb->restart_at      = restart && *restart && !g_restart_done ? atof(restart) : 0.0;
 
     const char *seed = getenv("ULLLAS_TEST_SEED");
     tb->rng          = seed && *seed ? (unsigned int)strtoul(seed, NULL, 10) : 0x12345678u;

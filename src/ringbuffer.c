@@ -1,33 +1,14 @@
 #include "ringbuffer.h"
+#include "atomics.h"
 #include <stdlib.h>
 #include <string.h>
 
 /*
- * Atomic ops on uint64_t for SPSC. Acquire on the foreign-written side,
- * release on the own-written side. The relaxed loads on the own side are
- * intentional - we always store the latest value ourselves on the same
- * thread, so a relaxed load races with no other writer.
+ * SPSC index protocol: acquire on the foreign-written side, release on the
+ * own-written side. The relaxed loads on the own side are intentional - we
+ * always store the latest value ourselves on the same thread, so a relaxed
+ * load races with no other writer.
  */
-#if defined(__GNUC__) || defined(__clang__)
-#define ATOMIC_LOAD_ACQ(p)       __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define ATOMIC_LOAD_RELAXED(p)   __atomic_load_n((p), __ATOMIC_RELAXED)
-#define ATOMIC_STORE_REL(p, v)   __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#define ATOMIC_STORE_RELAXED(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
-#elif defined(_MSC_VER)
-#include <windows.h>
-static inline uint64_t rb_atomic_load_acq(const uint64_t *p) {
-    return (uint64_t)InterlockedExchangeAdd64((volatile LONG64 *)p, 0);
-}
-static inline void rb_atomic_store_rel(uint64_t *p, uint64_t v) {
-    InterlockedExchange64((volatile LONG64 *)p, (LONG64)v);
-}
-#define ATOMIC_LOAD_ACQ(p)          rb_atomic_load_acq(p)
-#define ATOMIC_LOAD_RELAXED(p)      (*(volatile uint64_t *)(p))
-#define ATOMIC_STORE_REL(p, v)      rb_atomic_store_rel((p), (v))
-#define ATOMIC_STORE_RELAXED(p, v)  (*(volatile uint64_t *)(p) = (v))
-#else
-#error Unsupported compiler for atomics
-#endif
 
 static size_t next_pow2(size_t n) {
     size_t p = 1;
@@ -218,7 +199,23 @@ size_t rb_read_interleaved(RingBuffer *rb, int32_t *dst, size_t frames) {
     return frames;
 }
 
-void rb_reset(RingBuffer *rb) {
-    uint64_t w = ATOMIC_LOAD_ACQ(&rb->write_frames);
-    ATOMIC_STORE_REL(&rb->read_frames, w);
+size_t rb_skip(RingBuffer *rb, size_t frames) {
+    size_t avail = rb_available_read_frames(rb);
+    if (frames > avail) frames = avail;
+    if (frames > 0) ATOMIC_STORE_REL(&rb->read_frames, ATOMIC_LOAD_RELAXED(&rb->read_frames) + frames);
+    return frames;
+}
+
+void rb_request_reset(RingBuffer *rb) {
+    ATOMIC_STORE_REL(&rb->reset_mark, ATOMIC_LOAD_RELAXED(&rb->write_frames));
+    ATOMIC_STORE_REL(&rb->reset_count, ATOMIC_LOAD_RELAXED(&rb->reset_count) + 1u);
+}
+
+int rb_apply_reset(RingBuffer *rb) {
+    uint64_t count = ATOMIC_LOAD_ACQ(&rb->reset_count);
+    if (count == rb->resets_applied) return 0;
+    rb->resets_applied = count;
+    uint64_t mark = ATOMIC_LOAD_ACQ(&rb->reset_mark);
+    if ((int64_t)(mark - ATOMIC_LOAD_RELAXED(&rb->read_frames)) > 0) ATOMIC_STORE_REL(&rb->read_frames, mark);
+    return 1;
 }

@@ -8,7 +8,9 @@ deterministic WAV backend.
 ```
 tests/
 ├── test_backend.c          headless "null" AudioBackend (WAV in/out, paced clock)
-├── unit_tests.c            protocol/PCM/FEC/PLC/ring-buffer/SRC unit tests
+├── unit_tests.c            protocol/PCM/FEC/PLC/ring-buffer/SRC/clock-estimator unit tests
+├── stream_tests.c          whole receiver (main.c) under a virtual clock: outages, jitter, drift, bursts
+├── asio_backend_tests.cpp  ASIO backend against a scripted driver (Windows)
 ├── fuzz/fuzz_protocol.c    libFuzzer target for the portable packet/DSP code
 └── tools/
     ├── gen_signals.py      deterministic tone/sweep/multitone/noise probes
@@ -47,6 +49,11 @@ cmake --build build --target ulllas_test ulllas_unit
 python3 tests/tools/run_suite.py --quick --out tests/out/latest
 ```
 
+`ctest --test-dir build` runs all C tests in about a second.  Timing-dependent
+receiver behaviour belongs in `stream_tests.c`: it includes the real `main.c`,
+replaces the clock and feeds packets directly, so minutes of streaming take
+milliseconds and give the same result every time.
+
 The oracle self-tests prove that the analyzer is sensitive to known defects:
 
 ```bash
@@ -78,6 +85,9 @@ findings ledger.  `results.json` carries a `gate` field per scenario (`strict`,
 `--full` adds formats, buffer/jitter sizes, clock-drift directions, marker
 latency, multi-receiver fan-out, buffer soak diagnostics, more network
 profiles and restart tests.  `--repeat N` repeats the matrix for stress runs.
+Scenarios run in parallel (`--jobs N`, default depends on the CPU count; use
+`--jobs 1` for a serial run).  Every scenario has its own processes, ports and
+output directory.
 `--no-plots` skips PNG generation for faster headless runs (the JSON/report
 metrics are unchanged).
 
@@ -87,7 +97,7 @@ Notable full-matrix groups:
 - `clean_4ch`, `clean_44k1`, `clean_96k`, `clean_float64`, `clean_wav16/24/32`: channel count, sample-rate and input-format coverage.
 - `clean_4ch_reversed_map`: simulated non-sequential `--out-channels` mapping; `format_mismatch`: bit-depth mismatch must not decode silently.
 - `clean_drift_comp_0ppm`: 0 ppm drift-comp control; currently fails on real SRC distortion.
-- `drift_measure_tx_plus_500ppm`: validates the buffer-slope drift estimator against a known clock error.
+- `drift_measure_tx_minus_500ppm`: validates the buffer-slope drift estimator against a known clock error.
 - `drift_comp_tx/rx_*`, `drift_comp_*_1500ppm`, `drift_comp_pitch_*`: independent sender/receiver clock errors in both directions; quality/pitch/buffer failures are real test failures.
 - `drift_comp_rx_plus_1500ppm_jitter1` / `drift_comp_tx_minus_1500ppm_jitter1`: one-packet jitter cushion with an independent clock in both directions; a full 256-frame output block must still be produced from the retained cushion when a packet-arrival boundary lands late, without increasing buffer target or latency.
 - `drift_comp_sched_jitter_rx_jitter1`: deterministic receiver callback timestamp jitter on a one-packet drift-comp stream; untrusted clock-rate fits must be ignored instead of driving the SRC ratio into a buffer-starving limit cycle.
@@ -316,6 +326,8 @@ These are only read when `ulllas_test` is built with `ULLLAS_TEST_BACKEND`
 | `ULLLAS_TEST_MARKER_EVENTS` | sender marker wall-clock event log |
 | `ULLLAS_TEST_JITTER_MS` | extra callback delay (milliseconds) |
 | `ULLLAS_TEST_JITTER_PROB` | probability of that delay per callback |
+| `ULLLAS_TEST_CALLBACK_BURST` | run N callbacks back-to-back every N periods (bursty software ASIO engines) |
+| `ULLLAS_TEST_RESTART_AT` | seconds until the backend asks once for a re-init (ASIO reset request) |
 | `ULLLAS_TEST_SEED` | deterministic jitter seed |
 | `ULLLAS_TEST_STATS` | final JSON counters path |
 | `ULLLAS_TEST_STATS_JSONL` | periodic JSONL counters path |

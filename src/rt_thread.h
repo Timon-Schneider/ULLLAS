@@ -1,6 +1,10 @@
 #ifndef ULLLAS_RT_THREAD_H
 #define ULLLAS_RT_THREAD_H
 
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -21,6 +25,20 @@ int rt_lock_memory(void);
 
 /* One-shot logging helpers used by the modules above. */
 void rt_log_warn_once(const char *msg);
+
+/* Minimal joinable thread. rt_thread_start returns 0 on success. */
+typedef struct {
+    void (*fn)(void *);
+    void *arg;
+#ifdef _WIN32
+    void *handle;
+#else
+    pthread_t handle;
+#endif
+} RtThread;
+
+int  rt_thread_start(RtThread *t, void (*fn)(void *), void *arg);
+void rt_thread_join(RtThread *t);
 
 #ifdef __cplusplus
 }

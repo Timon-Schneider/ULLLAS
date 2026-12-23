@@ -18,6 +18,9 @@ logs and a proxy JSON summary.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import contextlib
+import io
 import json
 import os
 import platform
@@ -185,8 +188,10 @@ def full_scenarios() -> list[Scenario]:
         Scenario("drift_comp_jitter1_blackout_recovery", "blackout", duration=8,
                  buffer=256, jitter=1, drift_comp=True, expect="stress",
                  thresholds={"max_underruns_after_settle": 2}),
-        Scenario("drift_measure_tx_plus_500ppm", "clean", duration=10,
-                 probe="noise_bw", tx_clock_ppm=500, expect="drift_measure"),
+        # A slow sender on a deep buffer: the receiver leaves a shrinking buffer
+        # alone, whereas it trims a growing one and would flatten the slope.
+        Scenario("drift_measure_tx_minus_500ppm", "clean", duration=10, jitter=8,
+                 probe="noise_bw", tx_clock_ppm=-500, expect="drift_measure"),
         Scenario("drift_no_comp_tx_minus_1500ppm", "clean", duration=10,
                  probe="multitone", tx_clock_ppm=-1500, expect="degradation"),
         Scenario("buffer_soak_0ppm", "clean", duration=30,
@@ -328,7 +333,21 @@ def configure_and_build(build_dir: Path) -> None:
     build_targets(build_dir, ["ulllas_test", "ulllas_unit"])
 
 
+# Parallel scenarios draw from disjoint ranges (set by run_isolated): a port
+# that is merely unused right now could be handed to two of them, and Windows
+# lets both receivers bind it.
+PORTS_PER_SCENARIO = 24
+port_range: Optional[Any] = None
+
+
 def free_port() -> int:
+    for port in port_range or ():
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                pass
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
@@ -343,7 +362,11 @@ def channel_list(n: int) -> str:
 def start_proc(cmd: list[str], env: dict[str, str], log_path: Path) -> subprocess.Popen:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = open(log_path, "wb")
-    p = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT)
+    # The streaming processes must not wait for the audio analysis of other
+    # scenarios.  (POSIX does not allow raising the priority unprivileged.)
+    flags = subprocess.HIGH_PRIORITY_CLASS if os.name == "nt" else 0
+    p = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
+                         creationflags=flags)
     p._log = log  # type: ignore[attr-defined]
     return p
 
@@ -1635,6 +1658,67 @@ def evaluate(sc: Scenario, m: dict[str, Any], process_failures: list[str]) -> tu
 
 
 # ---------------------------------------------------------------------------
+# Parallel execution
+# ---------------------------------------------------------------------------
+
+def default_jobs() -> int:
+    """Scenarios stream in real time and mostly wait, but their paced threads
+    must be scheduled on time.  On Windows the test backend sleeps precisely;
+    elsewhere sender and receiver spin for the last milliseconds of every
+    period and need a hardware thread each, plus one for the emulator."""
+    per_scenario = 2 if os.name == "nt" else 3
+    return max(1, min(12, (os.cpu_count() or 1) // per_scenario))
+
+
+def run_isolated(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
+                 tones: list[float], plots: bool, index: int) -> tuple[dict[str, Any], str]:
+    """Run one scenario (in a worker process) and capture what it prints."""
+    global PLOTS, port_range
+    PLOTS = plots
+    first = 20000 + index % 1000 * PORTS_PER_SCENARIO
+    port_range = iter(range(first, first + PORTS_PER_SCENARIO))
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        try:
+            runner = run_multi_scenario if sc.receivers > 1 else run_scenario
+            m = runner(bin_path, sc, out_dir, ref, tones)
+        except Exception as exc:
+            print(f"  EXCEPTION in {sc.name}: {exc!r}")
+            m = {"scenario": asdict(sc), "passed": False,
+                 "failure_reasons": [f"exception: {exc!r}"], "grade": "F"}
+    return m, log.getvalue()
+
+
+def run_all(bin_path: Path, scenarios: list[Scenario], out_dir: Path, ref: Path,
+            tones: list[float], jobs: int) -> list[dict[str, Any]]:
+    """Run scenarios, `jobs` at a time; results keep the given order.
+
+    Processes rather than threads: the audio analysis is CPU-bound Python and
+    would delay the process kills and restarts other scenarios time.
+    """
+    if jobs <= 1:
+        results = []
+        for i, sc in enumerate(scenarios):
+            m, text = run_isolated(bin_path, sc, out_dir, ref, tones, PLOTS, i)
+            print(text, end="", flush=True)
+            results.append(m)
+        return results
+    by_index: dict[int, dict[str, Any]] = {}
+    # Longest first, so that no long scenario is left running alone at the end.
+    order = sorted(range(len(scenarios)),
+                   key=lambda i: -(scenarios[i].duration + 3 * scenarios[i].receivers))
+    with concurrent.futures.ProcessPoolExecutor(min(jobs, len(scenarios))) as pool:
+        futures = {}
+        for i in order:
+            futures[pool.submit(run_isolated, bin_path, scenarios[i], out_dir, ref,
+                                tones, PLOTS, i)] = i
+        for fut in concurrent.futures.as_completed(futures):
+            by_index[futures[fut]], text = fut.result()
+            print(text, end="", flush=True)
+    return [by_index[i] for i in range(len(scenarios))]
+
+
+# ---------------------------------------------------------------------------
 # Unit tests and report
 # ---------------------------------------------------------------------------
 
@@ -1876,6 +1960,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--binary", default="", help="path to ulllas_test")
     ap.add_argument("--out", default=str(TESTS_DIR / "out" / "latest"))
     ap.add_argument("--repeat", type=int, default=1, help="repeat the matrix N times")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="scenarios to run at the same time (default: depends on the "
+                         "number of CPUs, at most 12; 1 = serial)")
     ap.add_argument("--no-unit", action="store_true")
     ap.add_argument("--fuzz", action="store_true", help="also run the UDP protocol fuzzer")
     ap.add_argument("--fuzz-seconds", type=float, default=10.0)
@@ -1935,28 +2022,23 @@ def main(argv: list[str] | None = None) -> int:
         "findings": [],
     }
 
+    todo = [Scenario(**{**asdict(sc), "name": sc.name if args.repeat == 1 else f"{sc.name}_r{rep + 1}"})
+            for rep in range(max(1, args.repeat)) for sc in scenarios]
+    # The quick matrix buffers 340 ms and tolerates a second scenario anywhere.
+    jobs = args.jobs if args.jobs > 0 else max(default_jobs(), 1 if args.full else 2)
+    print(f"{len(todo)} scenario(s), {min(jobs, len(todo))} at a time", flush=True)
+    results["jobs"] = jobs
+    results["scenarios"] = run_all(bin_path, todo, out_dir, ref, tones, jobs)
+
     failures = 0
-    for rep in range(max(1, args.repeat)):
-        for sc in scenarios:
-            name = sc.name if args.repeat == 1 else f"{sc.name}_r{rep + 1}"
-            sc2 = Scenario(**{**asdict(sc), "name": name})
-            try:
-                if sc2.receivers > 1:
-                    m = run_multi_scenario(bin_path, sc2, out_dir, ref, tones)
-                else:
-                    m = run_scenario(bin_path, sc2, out_dir, ref, tones)
-            except Exception as exc:
-                print(f"  EXCEPTION in {name}: {exc!r}", flush=True)
-                m = {"scenario": asdict(sc2), "passed": False,
-                     "failure_reasons": [f"exception: {exc!r}"], "grade": "F"}
-            results["scenarios"].append(m)
-            if not m.get("passed"):
-                failures += 1
-                results["findings"].append({
-                    "scenario": name,
-                    "finding": sc2.known_issue or "test failed",
-                    "reasons": m.get("failure_reasons", []),
-                })
+    for sc, m in zip(todo, results["scenarios"]):
+        if not m.get("passed"):
+            failures += 1
+            results["findings"].append({
+                "scenario": sc.name,
+                "finding": sc.known_issue or "test failed",
+                "reasons": m.get("failure_reasons", []),
+            })
 
     gate_counts: dict[str, dict[str, int]] = {}
     for m in results["scenarios"]:

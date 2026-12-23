@@ -11,10 +11,6 @@
 #pragma comment(lib, "ws2_32.lib")
 #endif
 #define close_socket closesocket
-#define sockerr      WSAGetLastError()
-#ifndef EWOULDBLOCK_ERR
-#define EWOULDBLOCK_ERR WSAEWOULDBLOCK
-#endif
 static int winsock_inited = 0;
 static void init_winsock(void) {
     if (!winsock_inited) {
@@ -26,12 +22,7 @@ static void init_winsock(void) {
 #else
 #include <unistd.h>
 #include <fcntl.h>
-#include <errno.h>
 #define close_socket   close
-#define sockerr        errno
-#ifndef EWOULDBLOCK_ERR
-#define EWOULDBLOCK_ERR EWOULDBLOCK
-#endif
 #define init_winsock() ((void)0)
 #endif
 
@@ -197,19 +188,16 @@ void udp_sender_destroy(UdpSender *tx) {
     tx->running = false;
 }
 
+/* Returns 1 if the packet was handed to the network. */
 static int send_one(UdpSender *tx, const uint8_t *buf, size_t len) {
     int sent = (int)sendto(tx->sock, (const char *)buf, (int)len, 0, (struct sockaddr *)&tx->target_addr,
                             sizeof(tx->target_addr));
     if (sent < 0) {
-        int e = sockerr;
-        if (e == EWOULDBLOCK_ERR) {
-            tx->total_send_errors++;
-            return 0;
-        }
         tx->total_send_errors++;
-        return -1;
+        return 0;
     }
-    return sent;
+    tx->total_packets_tx++;
+    return 1;
 }
 
 static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int channels_count, int samples,
@@ -241,12 +229,19 @@ static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int c
                               tx->packet_buf + PCM_HEADER_SIZE, payload_capacity);
     if (pcm_len == 0) return -1;
 
+    /* All packets of a FEC group must have the same payload size. A short
+     * block is padded; num_samples tells the receiver how much is audio. */
+    if (tx->fec_group_size > 0 && pcm_len < tx->fec.payload_size) {
+        memset(tx->packet_buf + PCM_HEADER_SIZE + pcm_len, 0, tx->fec.payload_size - pcm_len);
+        pcm_len = tx->fec.payload_size;
+    }
+
     size_t total = PCM_HEADER_SIZE + pcm_len;
 
-    int rc = send_one(tx, tx->packet_buf, total);
-    if (rc < 0) return -1;
-
-    tx->total_packets_tx++;
+    /* The sequence advances even if the packet could not be sent. The time it
+     * covers has passed either way, and only a gap in the sequence makes the
+     * receiver recover or conceal it. */
+    send_one(tx, tx->packet_buf, total);
     tx->total_frames_tx += (uint64_t)samples;
     tx->sequence++;
 
@@ -261,12 +256,8 @@ static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int c
             p.timestamp = tx->timestamp + (uint64_t)sample_offset;
             pcm_header_write(tx->packet_buf, &p);
             memcpy(tx->packet_buf + PCM_HEADER_SIZE, fec_tx_parity_buf(&tx->fec), pcm_len);
-            int rcp = send_one(tx, tx->packet_buf, total);
+            if (send_one(tx, tx->packet_buf, total)) tx->total_fec_parity_tx++;
             fec_tx_clear_after_emit(&tx->fec);
-            if (rcp >= 0) {
-                tx->total_packets_tx++;
-                tx->total_fec_parity_tx++;
-            }
             tx->sequence++;
         }
     }
@@ -279,6 +270,12 @@ int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int ch
     if (samples <= 0 || channels_count <= 0) return -1;
 
     int max_per_pkt = tx->max_samples_per_packet;
+    if (tx->fec_group_size > 0) {
+        /* The device may deliver more than its nominal block; one FEC packet
+         * holds exactly one nominal block. */
+        int fec_samples = (int)(tx->fec.payload_size / ((size_t)channels_count * (size_t)pcm_bytes_per_sample(tx->bit_depth)));
+        if (max_per_pkt > fec_samples) max_per_pkt = fec_samples;
+    }
     /* Split large audio blocks into balanced MTU-sized packets instead of
      * max-sized packets plus a tiny tail (see udp_chunk.h). */
     int packets = udp_chunk_packet_count(samples, max_per_pkt);
@@ -288,10 +285,7 @@ int udp_sender_send_planar(UdpSender *tx, const int32_t *const *channels, int ch
         int remaining = samples - offset;
         int left      = packets - i;
         int chunk     = udp_chunk_size(remaining, left, max_per_pkt);
-        if (emit_data_packet(tx, channels, channels_count, chunk, offset) < 0) {
-            /* Hard error - keep going so audio doesn't stall, but
-             * count it. */
-        }
+        emit_data_packet(tx, channels, channels_count, chunk, offset);
         offset += chunk;
     }
     tx->timestamp += (uint64_t)samples;

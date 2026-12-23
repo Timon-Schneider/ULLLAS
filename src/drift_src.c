@@ -65,7 +65,7 @@ void drift_src_init_capacity(DriftSrc *s, int channels, size_t min_frames)
     if (min_frames < (size_t)DRIFT_SRC_FIFO) min_frames = (size_t)DRIFT_SRC_FIFO;
     size_t cap = next_pow2(min_frames);
     memset(s, 0, sizeof(*s));
-    s->buf       = (int32_t *)calloc(cap * (size_t)(channels > 0 ? channels : 1), sizeof(int32_t));
+    s->buf       = (int32_t *)calloc((cap + DRIFT_SRC_TAPS) * (size_t)(channels > 0 ? channels : 1), sizeof(int32_t));
     s->mask      = cap - 1;
     s->channels  = channels;
     s->ratio     = 1.0;
@@ -119,6 +119,10 @@ void drift_src_push(DriftSrc *s, const int32_t *interleaved, size_t frames)
     if (first < frames) {
         memcpy(s->buf, interleaved + first * (size_t)ch,
                (frames - first) * (size_t)ch * sizeof(int32_t));
+    }
+    if (w < DRIFT_SRC_TAPS || first < frames) {
+        /* Keep the mirror of the first frames behind the ring's end. */
+        memcpy(s->buf + cap * (size_t)ch, s->buf, DRIFT_SRC_TAPS * (size_t)ch * sizeof(int32_t));
     }
     s->write_idx = (w + frames) & s->mask;
     s->avail    += frames;
@@ -240,22 +244,34 @@ size_t drift_src_process(DriftSrc *s,
         int si0 = (int)ridx - leftmost;
         int right_avail = (int)s->avail - 1 - (int)ridx;
 
+        /* Interpolated kernel for this phase, shared by all channels. */
+        double w[DRIFT_SRC_TAPS];
+        for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
+            w[tap] = coeff[s0][tap] + (coeff[s1][tap] - coeff[s0][tap]) * f;
+        }
+
         if (right_avail >= leftmost + 1) {
-            for (int c = 0; c < ch; c++) {
-                double v = 0.0;
+            /* Whole kernel is buffered.  The mirrored tail keeps the window
+             * contiguous, so channels can be filtered pairwise without
+             * per-tap wrap checks. */
+            size_t         start = (s->read_idx + ridx - (size_t)leftmost) & s->mask;
+            const int32_t *x     = s->buf + start * stride;
+            int            c     = 0;
+            for (; c + 1 < ch; c += 2) {
+                double a = 0.0, b = 0.0;
                 for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-                    double w = coeff[s0][tap] * (1.0 - f) + coeff[s1][tap] * f;
-                    int    si = si0 + tap;
-                    size_t rb_pos;
-                    if (si < 0)
-                        rb_pos = (s->read_idx - (size_t)(-si)) & s->mask;
-                    else if ((size_t)si >= s->avail)
-                        rb_pos = ((s->read_idx + s->avail - 1) & s->mask);
-                    else
-                        rb_pos = ((s->read_idx + (size_t)si) & s->mask);
-                    v += w * (double)s->buf[rb_pos * stride + (size_t)c];
+                    a += w[tap] * (double)x[(size_t)tap * stride + (size_t)c];
+                    b += w[tap] * (double)x[(size_t)tap * stride + (size_t)c + 1u];
                 }
-                planar_out[c][k] = clamp32(v);
+                planar_out[c][k]     = clamp32(a);
+                planar_out[c + 1][k] = clamp32(b);
+            }
+            if (c < ch) {
+                double a = 0.0;
+                for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
+                    a += w[tap] * (double)x[(size_t)tap * stride + (size_t)c];
+                }
+                planar_out[c][k] = clamp32(a);
             }
             continue;
         }
@@ -291,7 +307,6 @@ size_t drift_src_process(DriftSrc *s,
             }
             double acc = 0.0;
             for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-                double w = coeff[s0][tap] * (1.0 - f) + coeff[s1][tap] * f;
                 int    si = si0 + tap;
                 double sv;
                 if (si < 0) {
@@ -305,7 +320,7 @@ size_t drift_src_process(DriftSrc *s,
                     size_t rb_pos = (s->read_idx + (size_t)si) & s->mask;
                     sv = (double)s->buf[rb_pos * stride + (size_t)c];
                 }
-                acc += w * sv;
+                acc += w[tap] * sv;
             }
             planar_out[c][k] = clamp32(acc);
         }

@@ -121,13 +121,15 @@ jobs:
             -DCMAKE_C_COMPILER=clang \
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-          cmake --build build-asan --target ulllas_test ulllas_unit --parallel
+          cmake --build build-asan --target ulllas_test ulllas_unit ulllas_stream_test --parallel
 
       - name: Unit tests under ASAN/UBSAN
         env:
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: python tests/tools/ci_run.py -- ./build-asan/ulllas_unit
+        run: |
+          python tests/tools/ci_run.py -- ./build-asan/ulllas_unit
+          python tests/tools/ci_run.py -- ./build-asan/ulllas_stream_test
 
       - name: Black-box UDP fuzz under ASAN
         if: ${{ !cancelled() }}

@@ -48,6 +48,9 @@ struct AudioBackend {
     int buffer_size;
     unsigned int sample_rate;
     int is_active;
+    /* Set (atomically, from any thread) when the device or server went away
+     * or asked for a re-init; the main loop then rebuilds the stream. */
+    int needs_restart;
 };
 
 AudioBackend *audio_backend_create(const char *backend_name);

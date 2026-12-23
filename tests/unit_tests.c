@@ -13,6 +13,10 @@
 #include "plc.h"
 #include "ringbuffer.h"
 #include "udp_chunk.h"
+#include "burst_est.h"
+#include "rate_est.h"
+#include "rx_seq.h"
+#include "sample_conv.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -584,9 +588,21 @@ static void test_ringbuffer(void) {
         CHECK(r2[i] == p2[i]);
     }
 
+    /* A reset requested by the producer takes effect when the consumer
+     * applies it, drops exactly what was written before the request, and is
+     * reported even if there was nothing left to drop. */
+    CHECK(rb_apply_reset(&rb) == 0);
     CHECK(rb_write_interleaved(&rb, a, 3) == 3);
-    rb_reset(&rb);
-    CHECK(rb_available_read_frames(&rb) == 0);
+    rb_request_reset(&rb);
+    CHECK(rb_available_read_frames(&rb) == 3);
+    CHECK(rb_write_interleaved(&rb, frame, 2) == 2);
+    CHECK(rb_apply_reset(&rb) == 1);
+    CHECK(rb_apply_reset(&rb) == 0);
+    CHECK(rb_available_read_frames(&rb) == 2);
+    CHECK(rb_read_interleaved(&rb, b, 1) == 1 && b[0] == frame[0]);
+    CHECK(rb_skip(&rb, 5) == 1 && rb_available_read_frames(&rb) == 0);
+    rb_request_reset(&rb);
+    CHECK(rb_apply_reset(&rb) == 1);
 
     /* Full-buffer clamping and partial reads. */
     CHECK(rb_write_interleaved(&rb, a, 8) == 8);
@@ -1065,6 +1081,125 @@ static void test_config_validation(void) {
     }
 }
 
+/* Data must not wait for the end of its group, only for a missing packet. */
+static void test_fec_emits_in_order_immediately(void) {
+    enum { N = 4, P = 8 };
+    uint8_t data[N][P], parity[P] = {0};
+    for (int i = 0; i < N; i++)
+        for (int j = 0; j < P; j++) parity[j] ^= data[i][j] = (uint8_t)(i * 29 + j * 5 + 3);
+
+    FecRxState rx;
+    FecCapture cap;
+    CHECK(fec_rx_init(&rx, N, P) == 0);
+    memset(&cap, 0, sizeof(cap));
+    cap.copy_len = P;
+    fec_rx_process(&rx, 0, 0, 128, data[0], P, fec_capture_cb, &cap);
+    CHECK(cap.calls == 1);
+    fec_rx_process(&rx, 2, 0, 128, data[2], P, fec_capture_cb, &cap);
+    fec_rx_process(&rx, 3, 0, 128, data[3], P, fec_capture_cb, &cap);
+    CHECK(cap.calls == 1); /* 1 is missing: hold 2 and 3 */
+    fec_rx_process(&rx, 4, 1, 128, parity, P, fec_capture_cb, &cap);
+    CHECK(cap.calls == 4 && cap.recovered == 1 && cap.nulls == 0);
+    CHECK(memcmp(cap.payload[1], data[1], P) == 0);
+
+    /* Joining in the middle of a group: nothing before was ever expected. */
+    fec_rx_reset(&rx);
+    memset(&cap, 0, sizeof(cap));
+    cap.copy_len = P;
+    fec_rx_process(&rx, 102, 0, 128, data[2], P, fec_capture_cb, &cap);
+    CHECK(cap.calls == 1 && cap.seq[0] == 102 && cap.nulls == 0);
+
+    /* Payload size follows the stream within the allocated capacity. */
+    CHECK(fec_rx_set_payload_size(&rx, 4) == 0 && rx.payload_size == 4);
+    CHECK(fec_rx_set_payload_size(&rx, P + 1) != 0 && fec_rx_set_payload_size(&rx, 0) != 0);
+    fec_rx_destroy(&rx);
+}
+
+static void test_rx_seq(void) {
+    const double p = 128.0 / 48000.0;
+    RxSeq        s;
+    uint32_t     missing;
+    memset(&s, 0, sizeof(s));
+    CHECK(rx_seq_check(&s, 0xFFFFFFFEu, p, 0.000, &missing) == RX_SEQ_OK && missing == 0);
+    CHECK(rx_seq_check(&s, 0xFFFFFFFFu, p, 0.003, &missing) == RX_SEQ_OK && missing == 0);
+    CHECK(rx_seq_check(&s, 1u, p, 0.009, &missing) == RX_SEQ_OK && missing == 1); /* wraps */
+    CHECK(rx_seq_check(&s, 1u, p, 0.009, &missing) == RX_SEQ_DUP);
+    CHECK(rx_seq_check(&s, 0u, p, 0.010, &missing) == RX_SEQ_LATE);
+    CHECK(rx_seq_check(&s, 5000u, p, 0.011, &missing) == RX_SEQ_FOREIGN);
+    CHECK(rx_seq_check(&s, 5001u, p, 0.012, &missing) == RX_SEQ_FOREIGN); /* stream still alive */
+    CHECK(rx_seq_check(&s, 2u, p, 0.013, &missing) == RX_SEQ_OK && missing == 0);
+    /* A gap that matches the elapsed time is an outage, not another stream. */
+    CHECK(rx_seq_check(&s, 2u + 3750u, p, 10.013, &missing) == RX_SEQ_OK && missing == 3749);
+    /* A restart needs two consecutive packets after a pause. */
+    CHECK(rx_seq_check(&s, 70u, p, 10.2, &missing) == RX_SEQ_LATE);
+    CHECK(rx_seq_check(&s, 90u, p, 10.21, &missing) == RX_SEQ_LATE);
+    CHECK(rx_seq_check(&s, 91u, p, 10.22, &missing) == RX_SEQ_RESTART);
+    CHECK(rx_seq_check(&s, 92u, p, 10.23, &missing) == RX_SEQ_OK && missing == 0);
+}
+
+static void test_burst_est(void) {
+    BurstEst b;
+    memset(&b, 0, sizeof(b));
+    uint32_t e = 0;
+    /* 1024-frame blocks in five packets. */
+    for (int k = 0; k < 20; k++)
+        for (int i = 0; i < 5; i++) e = burst_add(&b, i < 4 ? 205 : 204, k * 1024.0 / 48000 + i * 2e-5, 48000);
+    CHECK(e == 1024);
+    /* Now and then the network merges two blocks: not structural. */
+    memset(&b, 0, sizeof(b));
+    for (int k = 0; k < 40; k++) {
+        double at = (k % 4 == 0 ? k + 1 : k) * 128.0 / 48000;
+        e         = burst_add(&b, 128, at + k * 1e-9, 48000);
+    }
+    CHECK(e == 128);
+}
+
+static void test_rate_estimator(void) {
+    RateEstimator e;
+    rate_reset(&e);
+    CHECK(!e.valid && e.rate == 1.0);
+
+    /* Late-only delays, as from Wi-Fi or a busy scheduler. */
+    const double true_rate = 1.0 + 250e-6;
+    double       t = 100.0;
+    uint64_t     f = 0;
+    for (int k = 0; k < 4000; k++) {
+        double delay = 1.5e-3 * -log((double)(rnd() >> 8) / 16777216.0 + 1e-9);
+        rate_add(&e, f, t + delay, 48000.0);
+        f += 128;
+        t = 100.0 + (double)f / (48000.0 * true_rate);
+    }
+    CHECK(e.valid);
+    CHECK(fabs(e.rate - true_rate) < 60e-6);
+    CHECK(e.slope_unc_ppm < 60.0);
+    CHECK(fabs(rate_position(&e, t, 48000.0) - (double)f) < 48.0);
+
+    /* A reordered packet is ignored, one absurd counter value (stray packet)
+     * must not poison or freeze the estimate. */
+    rate_add(&e, f - 1000, t, 48000.0);
+    CHECK(e.valid);
+    rate_add(&e, (uint64_t)1 << 60, t, 48000.0);
+    for (int k = 0; k < 1000; k++) {
+        rate_add(&e, f, t, 48000.0);
+        f += 128;
+        t += 128.0 / (48000.0 * true_rate);
+    }
+    CHECK(e.valid && fabs(e.rate - true_rate) < 20e-6);
+}
+
+static void test_sample_from_float(void) {
+    /* Clipped peaks must keep their sign. */
+    CHECK(sample_from_float(1.0) == INT32_MAX);
+    CHECK(sample_from_float(1.5f) == INT32_MAX);
+    CHECK(sample_from_float(INFINITY) == INT32_MAX);
+    CHECK(sample_from_float(-1.0) == INT32_MIN);
+    CHECK(sample_from_float(-7.0f) == INT32_MIN);
+    CHECK(sample_from_float(NAN) == 0);
+    CHECK(sample_from_float(0.0) == 0);
+    CHECK(sample_from_float(0.5) == 1 << 30);
+    CHECK(sample_from_float(-0.5) == -(1 << 30));
+}
+
 int main(void) {
     test_config_client_name();
     test_config_validation();
@@ -1081,6 +1216,11 @@ int main(void) {
     test_udp_chunk_plan();
     test_drift_src();
     test_drift_src_fidelity();
+    test_fec_emits_in_order_immediately();
+    test_rx_seq();
+    test_burst_est();
+    test_rate_estimator();
+    test_sample_from_float();
 
     printf("unit tests: %d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

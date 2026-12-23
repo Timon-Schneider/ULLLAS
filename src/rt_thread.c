@@ -8,6 +8,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <process.h>
 #elif defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -118,3 +119,39 @@ int rt_lock_memory(void) {
     return 0;
 #endif
 }
+
+#ifdef _WIN32
+static unsigned __stdcall thread_entry(void *p) {
+    RtThread *t = (RtThread *)p;
+    t->fn(t->arg);
+    return 0;
+}
+
+int rt_thread_start(RtThread *t, void (*fn)(void *), void *arg) {
+    t->fn     = fn;
+    t->arg    = arg;
+    t->handle = (void *)_beginthreadex(NULL, 0, thread_entry, t, 0, NULL);
+    return t->handle ? 0 : -1;
+}
+
+void rt_thread_join(RtThread *t) {
+    WaitForSingleObject((HANDLE)t->handle, INFINITE);
+    CloseHandle((HANDLE)t->handle);
+}
+#else
+static void *thread_entry(void *p) {
+    RtThread *t = (RtThread *)p;
+    t->fn(t->arg);
+    return NULL;
+}
+
+int rt_thread_start(RtThread *t, void (*fn)(void *), void *arg) {
+    t->fn  = fn;
+    t->arg = arg;
+    return pthread_create(&t->handle, NULL, thread_entry, t) == 0 ? 0 : -1;
+}
+
+void rt_thread_join(RtThread *t) {
+    pthread_join(t->handle, NULL);
+}
+#endif

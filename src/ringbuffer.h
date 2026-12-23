@@ -45,11 +45,14 @@ typedef struct {
 
     /* Producer-modified, consumer-read. Padded onto its own cache line. */
     ULLLAS_ALIGNAS(ULLLAS_CACHE_LINE) uint64_t write_frames;
-    char _pad_after_write[ULLLAS_CACHE_LINE - sizeof(uint64_t)];
+    uint64_t reset_mark;  /* frames before this index belong to a discarded stream */
+    uint64_t reset_count; /* bumped after reset_mark is published */
+    char _pad_after_write[ULLLAS_CACHE_LINE - 3 * sizeof(uint64_t)];
 
     /* Consumer-modified, producer-read. */
     ULLLAS_ALIGNAS(ULLLAS_CACHE_LINE) uint64_t read_frames;
-    char _pad_after_read[ULLLAS_CACHE_LINE - sizeof(uint64_t)];
+    uint64_t resets_applied; /* consumer-private */
+    char _pad_after_read[ULLLAS_CACHE_LINE - 2 * sizeof(uint64_t)];
 } RingBuffer;
 
 int  rb_init(RingBuffer *rb, size_t capacity_frames, int channels);
@@ -70,7 +73,15 @@ size_t rb_read(RingBuffer *rb, int32_t *const *channels, size_t frames);
 size_t rb_write_interleaved(RingBuffer *rb, const int32_t *src, size_t frames);
 size_t rb_read_interleaved(RingBuffer *rb, int32_t *dst, size_t frames);
 
-void rb_reset(RingBuffer *rb);
+/* Consumer: drop up to `frames` of the oldest audio. Returns frames dropped. */
+size_t rb_skip(RingBuffer *rb, size_t frames);
+
+/* Discard everything written so far without the producer ever touching the
+ * consumer's read index: the producer marks the position, the consumer jumps
+ * there the next time it calls rb_apply_reset() (returns 1 if it did). Frames
+ * written after the request are kept. */
+void rb_request_reset(RingBuffer *rb); /* producer side */
+int  rb_apply_reset(RingBuffer *rb);   /* consumer side */
 
 #ifdef __cplusplus
 }

@@ -140,7 +140,7 @@ ulllas recv --out-channels 0,1 --port 9000
 | `--unicast` | both | off | Use unicast instead of multicast |
 | `--jitter <packets>` | recv | `2` | Receiver-only: static jitter buffer size in packets (1–8). Ignored on sender |
 | `--plc` | recv | off | Packet loss concealment: hold the last frame briefly then fade to silence on loss. No added latency |
-| `--fec <N>` | both | off | XOR forward error correction: send a parity packet every `N` data packets. Receiver delays playback by one FEC group (`N+1` packets) to enable recovery. `N` in `[2..16]` |
+| `--fec <N>` | both | off | XOR forward error correction: send a parity packet every `N` data packets. Receiver delays playback by one FEC group (`N+1` packets) to enable recovery. `N` in `[2..16]`. Use the same `N` on both ends; if they differ the stream plays without recovery |
 | `--drift-comp` | recv | off | Smoothly adjusts the sample rate via Lanczos SRC to track the sender's clock over long sessions. Feed-forward clock-rate estimate; adds only filter history (~0.24 ms) |
 | `--list-devices` | both | — | List audio devices and exit |
 | `--verbose` | both | off | Show peak levels and full stats in status line |
@@ -519,6 +519,8 @@ cross-OS testing without a second PC.
 ### High latency / audio glitches
 - Reduce `--buffer` (try 64 or 96) for lower latency. On macOS, check if the device rounded your request.
 - Increase `--jitter` (1–8) on the receiver for fewer glitches on unreliable networks.
+- After an outage or a network stall the receiver returns to its configured latency by itself: buffered audio that has not been needed for 5 seconds is skipped with a short cross-fade.
+- With `--drift-comp`, a link that keeps using up the jitter buffer is allowed some extra latency instead of underrunning again and again. Raise `--jitter` if you prefer a fixed value.
 - Use a wired Ethernet connection. Wi-Fi adds unpredictable jitter.
 - Close other applications using the audio driver.
 - On Linux, reduce the JACK server's buffer size via `qjackctl` or `jackd` settings.
