@@ -12,6 +12,7 @@ Run with:
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -342,6 +343,50 @@ class FillLevel(unittest.TestCase):
                          "since": since}) for k in range(1500)))
                     level = analyze_buffer_telemetry(path, RATE)["median_level_after_settle"]
                     self.assertAlmostEqual(level, 768 + extra, delta=2)
+
+    def _drift_ppm(self, seed: int = 1, tx_ppm: float = 0.0, extra_every: int = 0) -> tuple[float, float]:
+        """Measured buffer drift of 8 s with 481-frame blocks in three packets, 1 ms of
+        network jitter and callbacks that coincide with the arrivals.  Returns it with
+        and without knowledge of the sender."""
+        rng = random.Random(seed)
+        block, parts = 481, (161, 160, 160)
+        arrivals, position, last = [], 0, 0.0
+        for k in range(1000):
+            for n in parts:
+                position += n
+                last = max(last, (k + 1) * block / (RATE * (1 + tx_ppm * 1e-6)) + rng.uniform(0, 2e-3))
+                arrivals.append((last, position))
+        rows, got = [], 0
+        for k in range(800):
+            now = (k + 4) * block / RATE + 1.2e-3
+            while got < len(arrivals) and arrivals[got][0] <= now:
+                got += 1
+            at, written = arrivals[got - 1]
+            extra = k // extra_every if extra_every else 0
+            total = written - k * block + extra
+            rows.append({"t": now, "total": total, "avail": total, "fifo": 0, "target": 962, "ratio": 1.0,
+                         "drift": 0, "started": 1, "nframes": block, "tx_burst": block,
+                         "since": (now - at) * RATE, "written": written})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.jsonl"
+            result = []
+            path.write_text("\n".join(json.dumps(r) for r in rows))
+            for sender in (RATE * (1 + tx_ppm * 1e-6), None):
+                result.append(analyze_buffer_telemetry(path, RATE, sender)["buffer_drift_ppm"])
+        return result[0], result[1]
+
+    def test_drift_does_not_depend_on_the_callback_phase(self) -> None:
+        runs = [self._drift_ppm(seed) for seed in range(40)]
+        self.assertGreater(max(abs(raw) for _, raw in runs), 150.0)  # used to fail an intact receiver
+        self.assertLess(max(abs(steady) for steady, _ in runs), 5.0)
+
+    def test_real_drift_is_still_measured(self) -> None:
+        for ppm in (-300.0, 200.0):
+            self.assertAlmostEqual(self._drift_ppm(tx_ppm=ppm)[0], ppm, delta=5.0)
+        # One frame too many inserted every 50 blocks: 2 frames per second.
+        self.assertAlmostEqual(self._drift_ppm(extra_every=50)[0], 2.0 * 1e6 / RATE, delta=5.0)
+        # Ten frames per second, for example from wrong concealment: over the limit.
+        self.assertGreater(self._drift_ppm(extra_every=10)[0], 150.0)
 
 
 class SkippedSurplus(unittest.TestCase):

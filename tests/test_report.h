@@ -28,6 +28,7 @@ void test_report_receiver(const Status *s, const RxReport *r, int final);
 typedef struct {
     double   t, abs, ratio, tx_rate, rx_rate, tx_unc, rx_unc, since;
     uint64_t frame, src_starved, skipped;
+    uint64_t written; /* sender frame counter at the end of the audio in the buffer */
     size_t   avail, fifo;
     int      nframes, target, started, drift, underruns;
     unsigned tx_burst, rx_burst;

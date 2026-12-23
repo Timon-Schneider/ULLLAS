@@ -180,6 +180,10 @@ profiles.
 - pitch deviation in cents over time (to see buffer automation bending pitch)
 - high-rate buffer telemetry: ring fill, SRC FIFO, target, ratio, underruns,
   first empty event after settling, and its before/after buffer context
+- buffer drift: what the sender's device delivers minus what the receiver
+  consumes, plus audio the receiver inserted or lost.  It is calculated from the
+  sender's own clock, not from the level alone: that one also depends on whether
+  a callback runs just before or just after a packet arrives
 - global SNR and per-block segmental SNR with coverage: low-correlation blocks
   are included as floor values, and the aligned fraction is reported/gated
 - p10 and median segmental SNR; `bad_segment_count` and `unaligned_segment_count`

@@ -62,7 +62,38 @@ def read_jsonl(path: str | Path | None) -> list[dict]:
     return rows
 
 
-def analyze_buffer_telemetry(path: str | Path | None, rate: int) -> dict[str, Any]:
+def sender_rate(audio_meta_path: str | Path | None) -> Optional[float]:
+    """Frames per second the sender's device really delivered, None if unknown."""
+    meta = read_json(audio_meta_path)
+    callbacks, wall = float(meta.get("callbacks") or 0), float(meta.get("wall_s") or 0)
+    if callbacks < 2 or wall <= 0 or meta.get("clock_ramp_ppm_per_s"):
+        return None
+    # The first callback comes at the start, not after one period.
+    return float(meta["frames"]) * (callbacks - 1) / callbacks / wall
+
+
+def buffer_drift(rows: list[dict], total: np.ndarray, t: np.ndarray, mask: np.ndarray,
+                 rate: int, tx_rate: Optional[float]) -> float:
+    """How fast the buffer fills (+) or drains, in ppm of the sample rate.
+
+    A callback finds a block more or less depending on whether it runs just before
+    or just after the packets arrive.  Where the two coincide, network jitter
+    decides, and over a few seconds the level of an intact buffer seems to change
+    by hundreds of ppm.  So do not wait for the packets: what the buffer holds
+    minus the sender's position it reaches up to is what the receiver has consumed,
+    plus or minus audio it inserted or lost.  The sender's own clock is the rest."""
+    slope = float(np.polyfit(t[mask], total[mask], 1)[0])
+    if tx_rate is not None and "written" in rows[0]:
+        written = np.array([float(r["written"]) for r in rows])[:len(total)][mask]
+        since = np.array([float(r["since"]) for r in rows])[:len(total)][mask]
+        # Not across an outage or a restart of the sender.
+        if written[0] > 0 and np.all(np.diff(written) >= 0) and since.max() < 0.1 * rate:
+            slope = float(np.polyfit(t[mask], total[mask] - written, 1)[0]) + tx_rate
+    return slope / float(rate) * 1e6
+
+
+def analyze_buffer_telemetry(path: str | Path | None, rate: int,
+                             tx_rate: Optional[float] = None) -> dict[str, Any]:
     """Summarise high-rate receiver ring/FIFO telemetry.
 
     Settling is defined as the first time total buffered audio stays above 90 %
@@ -151,8 +182,7 @@ def analyze_buffer_telemetry(path: str | Path | None, rate: int) -> dict[str, An
     buffer_drift_ppm = None
     try:
         if len(ta) > 20 and len(t[mask]) == len(ta):
-            slope = float(np.polyfit(t[mask], ta, 1)[0])
-            buffer_drift_ppm = slope / float(rate) * 1e6
+            buffer_drift_ppm = buffer_drift(rows, total, t, mask, rate, tx_rate)
     except Exception:
         buffer_drift_ppm = None
     return {
@@ -1229,6 +1259,7 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
             reference_offset_s: float = 0.0,
             latency_offset_s: float = 0.0,
             telemetry_path: str | Path | None = None,
+            sender_meta_path: str | Path | None = None,
             audio_meta_path: str | Path | None = None,
             diagnostics_plot: str | Path | None = None,
             marker_events_path: str | Path | None = None) -> dict[str, Any]:
@@ -1417,11 +1448,12 @@ def analyze(reference: str | Path, output: str | Path, tones: list[float] | None
         result["thd_percent"] = None
         result["thd_n_percent"] = None
 
-    result["buffer_telemetry"] = analyze_buffer_telemetry(telemetry_path, rate_ref)
-    buffer_drift = result["buffer_telemetry"].get("buffer_drift_ppm")
-    if buffer_drift is not None:
-        result["buffer_drift_ppm"] = float(buffer_drift)
-        result["drift_ppm"] = float(buffer_drift)
+    result["buffer_telemetry"] = analyze_buffer_telemetry(telemetry_path, rate_ref,
+                                                          sender_rate(sender_meta_path))
+    drift = result["buffer_telemetry"].get("buffer_drift_ppm")
+    if drift is not None:
+        result["buffer_drift_ppm"] = float(drift)
+        result["drift_ppm"] = float(drift)
     result["pitch"] = analyze_pitch(out, rate_ref, tones)
     result["marker_latency"] = analyze_marker_latency(marker_events_path, telemetry_path,
                                                        out, rate_ref)

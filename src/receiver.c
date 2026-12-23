@@ -44,6 +44,7 @@ static void add_telemetry(Receiver *r, const JbBlock *b) {
                                  .tx_burst    = (unsigned)b->tx_burst,
                                  .rx_burst    = (unsigned)b->rx_burst,
                                  .skipped     = r->jb.skipped,
+                                 .written     = r->net.written,
                                  /* frames since the last packet */
                                  .since = bits ? (b->now - arrival) * (double)r->sample_rate : 0.0});
 }

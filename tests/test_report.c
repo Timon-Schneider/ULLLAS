@@ -105,10 +105,10 @@ void telemetry_write(Telemetry *t) {
                 "\"total\":%zu,\"target\":%d,\"started\":%d,\"drift\":%d,\"ratio\":%.9f,"
                 "\"tx_rate\":%.9f,\"rx_rate\":%.9f,\"tx_unc\":%.3f,\"rx_unc\":%.3f,"
                 "\"underruns\":%d,\"src_starved\":%llu,\"tx_burst\":%u,\"rx_burst\":%u,"
-                "\"skipped\":%llu,\"since\":%.1f}\n",
+                "\"skipped\":%llu,\"since\":%.1f,\"written\":%llu}\n",
                 r->t, r->abs, (ull)r->frame, r->nframes, r->avail, r->fifo, r->avail + r->fifo, r->target, r->started,
                 r->drift, r->ratio, r->tx_rate, r->rx_rate, r->tx_unc, r->rx_unc, r->underruns, (ull)r->src_starved,
-                r->tx_burst, r->rx_burst, (ull)r->skipped, r->since);
+                r->tx_burst, r->rx_burst, (ull)r->skipped, r->since, (ull)r->written);
     }
     fflush(t->file);
     ATOMIC_STORE_REL(&t->out, out);

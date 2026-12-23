@@ -746,6 +746,7 @@ def run_scenario(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
                                   latency_offset_s=tx_launch_offset,
                                   telemetry_path=case_dir / "receiver_telemetry.jsonl",
                                   audio_meta_path=case_dir / "receiver_audio.json",
+                                  sender_meta_path=case_dir / "sender_audio.json",
                                   diagnostics_plot=(case_dir / "diagnostics.png") if PLOTS else None,
                                   marker_events_path=case_dir / "sender_markers.jsonl")
             except Exception as exc:
