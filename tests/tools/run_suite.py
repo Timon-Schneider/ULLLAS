@@ -1223,7 +1223,7 @@ def _telemetry_checks(sc: Scenario, m: dict[str, Any], reasons: list[str],
                            f"configured {expected_target} frames")
     limit_fill = sc.thresholds.get("max_median_fill_frames")
     if limit_fill is not None:
-        fill = tm.get("median_total_after_settle")
+        fill = tm.get("median_level_after_settle", tm.get("median_total_after_settle"))
         if fill is None or float(fill) > float(limit_fill):
             reasons.append(f"median buffer fill {fill} > {limit_fill} frames")
     limit_drift = sc.thresholds.get("max_abs_buffer_drift_ppm")
@@ -1700,47 +1700,20 @@ def default_jobs() -> int:
     return max(1, min(12, (os.cpu_count() or 1) // per_scenario))
 
 
-# Shared CI machines pause a process for many milliseconds now and then.  Audio
-# is lost for good then, whatever the receiver does, so such a run says nothing
-# about the product: repeat it.  Only a measured stall counts; a failure without
-# one stands.
-MAX_ATTEMPTS = 3
-
-
 def machine_stall_ms(case_dir: Path) -> float:
-    """Longest time any process of the scenario was kept from running."""
+    """Longest time a process of the scenario was kept from running.
+
+    Helps to interpret a failure; it never excuses one."""
     worst = 0.0
     for path in list(case_dir.glob("*audio*.json")) + list(case_dir.glob("proxy*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(data, dict):
-            continue
-        callbacks = float(data.get("callbacks") or 0)
-        if callbacks and float(data.get("callback_busy_avg_ms") or 0.0) > \
-                0.25 * 1000.0 * float(data.get("wall_s") or 0.0) / callbacks:
-            continue  # callbacks are late because our own code is too slow
-        worst = max(worst, float(data.get("late_max_ms") or 0.0),
-                    float(data.get("max_stall_ms") or 0.0))
+        if isinstance(data, dict):
+            worst = max(worst, float(data.get("late_max_ms") or 0.0),
+                        float(data.get("max_stall_ms") or 0.0))
     return worst
-
-
-def run_until_conclusive(runner: Any, bin_path: Path, sc: Scenario, out_dir: Path,
-                         ref: Path, tones: list[float]) -> dict[str, Any]:
-    tolerated = 0.5 * sc.jitter * sc.buffer / sc.sample_rate * 1000.0
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        m = runner(bin_path, sc, out_dir, ref, tones)
-        stall = machine_stall_ms(out_dir / sc.name)
-        m["attempts"], m["machine_stall_ms"] = attempt, stall
-        if m.get("passed") or stall <= tolerated or attempt == MAX_ATTEMPTS:
-            break
-        print(f"  REPEAT {sc.name}: failed while the machine stalled for {stall:.1f} ms "
-              f"(jitter buffer {2 * tolerated:.1f} ms), attempt {attempt}/{MAX_ATTEMPTS}")
-        kept = out_dir / f"{sc.name}.stalled-{attempt}"
-        shutil.rmtree(kept, ignore_errors=True)
-        (out_dir / sc.name).rename(kept)
-    return m
 
 
 def run_isolated(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
@@ -1754,7 +1727,8 @@ def run_isolated(bin_path: Path, sc: Scenario, out_dir: Path, ref: Path,
     with contextlib.redirect_stdout(log):
         try:
             runner = run_multi_scenario if sc.receivers > 1 else run_scenario
-            m = run_until_conclusive(runner, bin_path, sc, out_dir, ref, tones)
+            m = runner(bin_path, sc, out_dir, ref, tones)
+            m["machine_stall_ms"] = machine_stall_ms(out_dir / sc.name)
         except Exception as exc:
             print(f"  EXCEPTION in {sc.name}: {exc!r}")
             m = {"scenario": asdict(sc), "passed": False,
@@ -1932,8 +1906,7 @@ def write_report(out_dir: Path, results: dict[str, Any]) -> None:
         if r.get("failure_reasons"):
             lines.append(f"- Reasons: {'; '.join(r['failure_reasons'])}")
         if "machine_stall_ms" in r:
-            lines.append(f"- Machine: longest stall {fmt(r['machine_stall_ms'])} ms, "
-                         f"attempts {r['attempts']}")
+            lines.append(f"- Machine: longest stall {fmt(r['machine_stall_ms'])} ms")
         if r.get("multi"):
             lines.append("")
             lines.append("| Receiver | Profile | Restarted | Grade | segSNR dB | Dropout ms | Clicks | Marker med ms |")

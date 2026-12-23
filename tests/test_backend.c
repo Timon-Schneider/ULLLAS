@@ -34,7 +34,9 @@
  *   ULLLAS_TEST_VERBOSE      print one JSON summary line at finish
  */
 
+#include "atomics.h"
 #include "audio.h"
+#include "ringbuffer.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -70,6 +72,19 @@ typedef pthread_t test_thread_t;
 #endif
 
 #define TEST_MAX_CHANNELS 16
+
+/* The callback thread stands in for a sound card and must never wait for a
+ * disk: that would be a dropout made by the test itself.  It only fills these
+ * buffers, writer_thread() does the file I/O. */
+#define RECORD_FRAMES  (1u << 18) /* 5 s at 48 kHz */
+#define MARKER_EVENTS  1024u
+static RingBuffer g_record;
+static struct {
+    uint64_t index, frame;
+    double   wall;
+} g_marker[MARKER_EVENTS];
+static uint64_t g_markers_in, g_markers_out;
+static uint64_t g_record_lost;
 
 typedef struct {
     int      channels;
@@ -118,6 +133,9 @@ typedef struct {
     /* Thread + pacing. */
     test_thread_t thread;
     int           thread_valid;
+    test_thread_t writer;
+    int           writer_valid;
+    int           writer_stop;
     volatile int  running;
     volatile int  finished;
     double        duration;
@@ -492,9 +510,12 @@ static int wav_out_open(TestBackend *tb, const char *path) {
     uint32_t byte_rate   = (uint32_t)tb->sample_rate * (uint32_t)out_ch * 4u;
     uint16_t block_align = (uint16_t)(out_ch * 4);
 
-    /* Keep the real-time callback from being blocked by small filesystem
-     * writes on hosted runners. */
-    setvbuf(f, NULL, _IOFBF, 1 << 20);
+    if (rb_init(&g_record, RECORD_FRAMES, out_ch) != 0) {
+        fclose(f);
+        return -1;
+    }
+    /* Touch the memory now, not in the callback. */
+    memset(g_record.buffer, 0, g_record.frame_count * (size_t)out_ch * sizeof(int32_t));
 
     fwrite("RIFF", 1, 4, f);
     wr_u32(f, 0); /* patched at close */
@@ -527,6 +548,8 @@ static void wav_out_close(TestBackend *tb) {
     wr_u32(f, data_bytes);
     fclose(f);
     tb->out_file = NULL;
+    rb_destroy(&g_record);
+    if (g_record_lost) fprintf(stderr, "test backend: %llu recorded frames lost\n", (unsigned long long)g_record_lost);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -553,13 +576,12 @@ static void fill_inputs(TestBackend *tb, int nframes) {
         int     click = 0;
         if (tb->marker_interval_frames && (uint64_t)frame == tb->next_marker_frame) {
             click = 1;
-            if (tb->marker_events) {
-                fprintf(tb->marker_events,
-                        "{\"role\":\"sender\",\"event\":\"marker\",\"index\":%llu,"
-                        "\"frame\":%llu,\"t_wall\":%.6f}\n",
-                        (unsigned long long)tb->marker_count,
-                        (unsigned long long)tb->next_marker_frame, now_seconds());
-                fflush(tb->marker_events);
+            uint64_t in = g_markers_in;
+            if (tb->marker_events && in - ATOMIC_LOAD_ACQ(&g_markers_out) < MARKER_EVENTS) {
+                g_marker[in % MARKER_EVENTS].index = tb->marker_count;
+                g_marker[in % MARKER_EVENTS].frame = tb->next_marker_frame;
+                g_marker[in % MARKER_EVENTS].wall  = now_seconds();
+                ATOMIC_STORE_REL(&g_markers_in, in + 1u);
             }
             tb->marker_count++;
             tb->next_marker_frame += tb->marker_interval_frames;
@@ -597,10 +619,41 @@ static void write_outputs(TestBackend *tb, int nframes) {
                 (src >= 0 && src < tb->num_out) ? tb->out_planar[src][i] : 0;
         }
     }
-    size_t samples = (size_t)nframes * (size_t)out_ch;
-    size_t written = fwrite(tb->interleaved, sizeof(int32_t), samples, tb->out_file);
-    tb->out_bytes += (uint64_t)written * sizeof(int32_t);
-    tb->out_frames += (uint64_t)(written / (size_t)out_ch);
+    size_t taken = rb_write_interleaved(&g_record, tb->interleaved, (size_t)nframes);
+    tb->out_frames += (uint64_t)taken;
+    g_record_lost += (uint64_t)nframes - (uint64_t)taken;
+}
+
+/* Everything the callback thread has handed over so far. */
+static void write_files(TestBackend *tb) {
+    static int32_t block[4096 * TEST_MAX_CHANNELS];
+    size_t         n;
+    while (tb->out_file && (n = rb_read_interleaved(&g_record, block, 4096)) > 0) {
+        tb->out_bytes += (uint64_t)fwrite(block, sizeof(int32_t), n * (size_t)g_record.channels, tb->out_file) *
+                         sizeof(int32_t);
+    }
+    uint64_t out = g_markers_out, in = ATOMIC_LOAD_ACQ(&g_markers_in);
+    if (!tb->marker_events || out == in) return;
+    for (; out != in; out++) {
+        fprintf(tb->marker_events,
+                "{\"role\":\"sender\",\"event\":\"marker\",\"index\":%llu,\"frame\":%llu,\"t_wall\":%.6f}\n",
+                (unsigned long long)g_marker[out % MARKER_EVENTS].index,
+                (unsigned long long)g_marker[out % MARKER_EVENTS].frame, g_marker[out % MARKER_EVENTS].wall);
+    }
+    fflush(tb->marker_events);
+    ATOMIC_STORE_REL(&g_markers_out, out);
+}
+
+static void writer_thread(TestBackend *tb) {
+    while (!ATOMIC_LOAD_INT(&tb->writer_stop)) {
+        write_files(tb);
+#ifdef _WIN32
+        Sleep(20);
+#else
+        usleep(20000);
+#endif
+    }
+    write_files(tb);
 }
 
 static unsigned int rng_next(TestBackend *tb) {
@@ -721,9 +774,17 @@ static DWORD WINAPI backend_thread_entry(LPVOID arg) {
     backend_thread((TestBackend *)arg);
     return 0;
 }
+static DWORD WINAPI writer_thread_entry(LPVOID arg) {
+    writer_thread((TestBackend *)arg);
+    return 0;
+}
 #else
 static void *backend_thread_entry(void *arg) {
     backend_thread((TestBackend *)arg);
+    return NULL;
+}
+static void *writer_thread_entry(void *arg) {
+    writer_thread((TestBackend *)arg);
     return NULL;
 }
 #endif
@@ -878,6 +939,17 @@ static int test_start(AudioBackend *ab) {
     tb->running   = 1;
     tb->finished  = 0;
     tb->callbacks = 0;
+    ATOMIC_STORE_INT(&tb->writer_stop, 0);
+#ifdef _WIN32
+    tb->writer = CreateThread(NULL, 0, writer_thread_entry, tb, 0, NULL);
+    tb->writer_valid = tb->writer != NULL;
+#else
+    tb->writer_valid = pthread_create(&tb->writer, NULL, writer_thread_entry, tb) == 0;
+#endif
+    if (!tb->writer_valid) {
+        tb->running = 0;
+        return -1;
+    }
 #ifdef _WIN32
     tb->thread = CreateThread(NULL, 0, backend_thread_entry, tb, 0, NULL);
     if (!tb->thread) {
@@ -912,6 +984,16 @@ static int test_stop(AudioBackend *ab) {
         tb->thread_valid = 0;
     }
 #endif
+    if (tb->writer_valid) {
+        ATOMIC_STORE_INT(&tb->writer_stop, 1);
+#ifdef _WIN32
+        WaitForSingleObject(tb->writer, INFINITE);
+        CloseHandle(tb->writer);
+#else
+        pthread_join(tb->writer, NULL);
+#endif
+        tb->writer_valid = 0;
+    }
     return 0;
 }
 

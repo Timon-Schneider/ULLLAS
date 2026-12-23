@@ -11,8 +11,6 @@ Run with:
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import tempfile
 import unittest
@@ -22,7 +20,7 @@ import numpy as np
 from scipy.io import wavfile
 
 import run_suite as rs
-from analyze_audio import analyze
+from analyze_audio import analyze, analyze_buffer_telemetry
 from gen_signals import tone_pair
 
 RATE = 48000
@@ -331,7 +329,43 @@ class ShardTests(unittest.TestCase):
                 rs.select_shard(rs.full_scenarios(), bad)
 
 
+class FillLevel(unittest.TestCase):
+    def test_level_does_not_depend_on_the_callback_phase(self) -> None:
+        """Same average level, callback just after or just before a packet."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.jsonl"
+            for since, total in ((5, 768 + 123), (128, 768), (250, 768 - 122)):
+                for extra in (0, 100):
+                    path.write_text("\n".join(json.dumps(
+                        {"t": k * 256 / RATE, "total": total + extra, "avail": total + extra, "fifo": 0,
+                         "target": 512, "ratio": 1.0, "drift": 1, "started": 1, "tx_burst": 256,
+                         "since": since}) for k in range(1500)))
+                    level = analyze_buffer_telemetry(path, RATE)["median_level_after_settle"]
+                    self.assertAlmostEqual(level, 768 + extra, delta=2)
+
+
 class SkippedSurplus(unittest.TestCase):
+    def test_skip_during_playback_is_a_defect(self) -> None:
+        """Even if the receiver reports it and cross-fades."""
+        ref = tone_pair(RATE, DURATION).astype(np.float64)
+        first, at, skipped = 40 * 128, 200 * 128, 256
+        out = np.zeros_like(ref)
+        out[first:at] = ref[:at - first]
+        out[at:] = ref[at - first + skipped:len(ref) - first + skipped]
+        fade = ((np.arange(128) + 1) / 129.0)[:, None]
+        out[at:at + 128] = ref[at - first:at - first + 128] * (1 - fade) + out[at:at + 128] * fade
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wavfile.write(root / "ref.wav", RATE, ref.astype(np.float32))
+            wavfile.write(root / "out.wav", RATE, out.astype(np.float32))
+            rows = [{"t": k * 128 / RATE, "frame": k * 128, "nframes": 128, "ratio": 1.0, "drift": 1,
+                     "started": int(k > 40), "skipped": skipped if k > 200 else 0,
+                     "total": 384, "target": 256} for k in range(len(out) // 128)]
+            (root / "t.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+            m = analyze(root / "ref.wav", root / "out.wav", telemetry_path=root / "t.jsonl")
+            self.assertLess(m["snr_db"], 20.0)
+            self.assertLess(m["aligned_segment_fraction"], 0.5)
+
     def test_backlog_dropped_at_start_is_not_a_defect(self) -> None:
         """Playback may start a packet into the stream; that is still aligned."""
         ref = tone_pair(RATE, DURATION).astype(np.float64)
@@ -353,37 +387,6 @@ class SkippedSurplus(unittest.TestCase):
                     self.assertGreater(m["aligned_segment_fraction"], 0.95)
                 else:  # unreported skips must still be noticed
                     self.assertLess(m["snr_db"], 20.0)
-
-
-class StalledMachine(unittest.TestCase):
-    """A run is repeated only if the machine verifiably stalled."""
-
-    def attempts(self, runs: list[tuple[bool, float, float]]) -> tuple[bool, int]:
-        """runs: (passed, latest callback in ms, average callback time in ms)"""
-        todo = list(runs)
-
-        def runner(_bin, sc, out_dir, _ref, _tones):
-            passed, late, busy = todo.pop(0)
-            case = Path(out_dir) / sc.name
-            case.mkdir(parents=True)
-            (case / "receiver_audio.json").write_text(json.dumps({
-                "callbacks": 1000, "wall_s": 2.667, "late_max_ms": late,
-                "callback_busy_avg_ms": busy}))
-            return {"passed": passed}
-
-        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            m = rs.run_until_conclusive(runner, Path(), rs.Scenario("x", "clean"), Path(tmp), Path(), [])
-        return m["passed"], m["attempts"]
-
-    def test_repeats(self) -> None:
-        self.assertEqual(self.attempts([(True, 50.0, 0.0)]), (True, 1))
-        self.assertEqual(self.attempts([(False, 12.0, 0.0), (True, 0.1, 0.0)]), (True, 2))
-        # A failure on a machine that kept up is a failure.
-        self.assertEqual(self.attempts([(False, 0.5, 0.0)]), (False, 1))
-        self.assertEqual(self.attempts([(False, 12.0, 0.0), (False, 0.5, 0.0)]), (False, 2))
-        # So is one that never goes away, or callbacks that are slow themselves.
-        self.assertEqual(self.attempts([(False, 12.0, 0.0)] * 3), (False, 3))
-        self.assertEqual(self.attempts([(False, 12.0, 2.5)]), (False, 1))
 
 
 if __name__ == "__main__":

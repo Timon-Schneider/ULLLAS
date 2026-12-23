@@ -263,6 +263,17 @@ static int sender_callback(const int32_t *const *inputs, int32_t *const *outputs
  *  Receiver
  * ---------------------------------------------------------------------- */
 
+#ifdef ULLLAS_TEST_BACKEND
+#define TELEMETRY_ROWS 65536u /* far more than the callbacks between two writes */
+typedef struct {
+    double   t, abs, ratio, tx_rate, rx_rate, tx_unc, rx_unc, since;
+    uint64_t frame, src_starved, skipped;
+    size_t   avail, fifo;
+    int      nframes, target, started, underruns;
+    unsigned tx_burst, rx_burst;
+} TelemetryRow;
+#endif
+
 typedef struct {
     Config       *cfg;
     RingBuffer    rb;
@@ -352,12 +363,37 @@ typedef struct {
     size_t buf_min;
     size_t buf_max;
 
-    /* Test-only high-rate buffer/pitch telemetry. */
-    FILE    *telemetry;
-    double   telemetry_start;
-    uint64_t telemetry_frames;
-    uint64_t telemetry_lines;
+#ifdef ULLLAS_TEST_BACKEND
+    /* High-rate buffer/pitch telemetry: filled by the audio callback, written
+     * to the file by the main thread. */
+    FILE         *telemetry;
+    TelemetryRow *telemetry_rows;
+    uint64_t      telemetry_in, telemetry_out;
+    double        telemetry_start;
+    uint64_t      telemetry_frames;
+#endif
 } ReceiverState;
+
+#ifdef ULLLAS_TEST_BACKEND
+static void telemetry_write(ReceiverState *st) {
+    if (!st->telemetry) return;
+    uint64_t in = ATOMIC_LOAD_ACQ(&st->telemetry_in), out = st->telemetry_out;
+    for (; out != in; out++) {
+        const TelemetryRow *r = &st->telemetry_rows[out % TELEMETRY_ROWS];
+        fprintf(st->telemetry,
+                "{\"t\":%.6f,\"abs\":%.6f,\"frame\":%llu,\"nframes\":%d,\"avail\":%zu,\"fifo\":%zu,"
+                "\"total\":%zu,\"target\":%d,\"started\":%d,\"drift\":%d,\"ratio\":%.9f,"
+                "\"tx_rate\":%.9f,\"rx_rate\":%.9f,\"tx_unc\":%.3f,\"rx_unc\":%.3f,"
+                "\"underruns\":%d,\"src_starved\":%llu,\"tx_burst\":%u,\"rx_burst\":%u,\"skipped\":%llu,\"since\":%.1f}\n",
+                r->t, r->abs, (unsigned long long)r->frame, r->nframes, r->avail, r->fifo, r->avail + r->fifo,
+                r->target, r->started, st->drift_comp_enabled, r->ratio, r->tx_rate, r->rx_rate, r->tx_unc, r->rx_unc,
+                r->underruns, (unsigned long long)r->src_starved, r->tx_burst, r->rx_burst,
+                (unsigned long long)r->skipped, r->since);
+    }
+    fflush(st->telemetry);
+    ATOMIC_STORE_REL(&st->telemetry_out, out);
+}
+#endif
 
 static int32_t compute_peak_interleaved(const int32_t *interleaved, int channels, int frames) {
     int32_t peak  = 0;
@@ -554,21 +590,22 @@ static void receiver_block(ReceiverState *st, int32_t *const *outputs, int nfram
     }
 
 #ifdef ULLLAS_TEST_BACKEND
-    if (st->telemetry) {
-        double now = test_backend_now_seconds();
-        size_t tel_fifo = st->drift_comp_enabled ? drift_src_avail(&st->src) : 0;
-        fprintf(st->telemetry,
-                "{\"t\":%.6f,\"abs\":%.6f,\"frame\":%llu,\"nframes\":%d,\"avail\":%zu,\"fifo\":%zu,"
-                "\"total\":%zu,\"target\":%d,\"started\":%d,\"drift\":%d,\"ratio\":%.9f,"
-                "\"tx_rate\":%.9f,\"rx_rate\":%.9f,\"tx_unc\":%.3f,\"rx_unc\":%.3f,"
-                "\"underruns\":%d,\"src_starved\":%llu,\"tx_burst\":%u,\"rx_burst\":%u,\"skipped\":%llu}\n",
-                now - st->telemetry_start, now, (unsigned long long)st->telemetry_frames, nframes,
-                avail, tel_fifo, avail + tel_fifo, st->jitter_target_frames, st->started,
-                st->drift_comp_enabled, st->src_ratio, st->tx_rate.rate, st->rx_rate.rate,
-                st->tx_rate.slope_unc_ppm, st->rx_rate.slope_unc_ppm,
-                st->underruns, (unsigned long long)st->src_starved, (unsigned)tx_burst, (unsigned)rx_burst,
-                (unsigned long long)st->total_skipped);
-        st->telemetry_lines++;
+    if (st->telemetry && st->telemetry_in - ATOMIC_LOAD_ACQ(&st->telemetry_out) < TELEMETRY_ROWS) {
+        double   at = test_backend_now_seconds(), arrival;
+        uint64_t bits = ATOMIC_LOAD_ACQ(&st->tx_arrival);
+        memcpy(&arrival, &bits, sizeof(arrival));
+        double since = bits ? (now - arrival) * (double)st->sample_rate : 0.0; /* frames since the last packet */
+        TelemetryRow *row = &st->telemetry_rows[st->telemetry_in % TELEMETRY_ROWS];
+        *row = (TelemetryRow){.t = at - st->telemetry_start, .abs = at, .frame = st->telemetry_frames,
+                              .nframes = nframes, .avail = avail,
+                              .fifo = st->drift_comp_enabled ? drift_src_avail(&st->src) : 0,
+                              .target = st->jitter_target_frames, .started = st->started, .ratio = st->src_ratio,
+                              .tx_rate = st->tx_rate.rate, .rx_rate = st->rx_rate.rate,
+                              .tx_unc = st->tx_rate.slope_unc_ppm, .rx_unc = st->rx_rate.slope_unc_ppm,
+                              .underruns = st->underruns, .src_starved = st->src_starved,
+                              .tx_burst = (unsigned)tx_burst, .rx_burst = (unsigned)rx_burst,
+                              .skipped = st->total_skipped, .since = since};
+        ATOMIC_STORE_REL(&st->telemetry_in, st->telemetry_in + 1u);
     }
     st->telemetry_frames += (uint64_t)nframes;
 #endif
@@ -1351,8 +1388,10 @@ static int run_receiver(Config *cfg) {
     {
         const char *tp = getenv("ULLLAS_TEST_TELEMETRY");
         if (tp && *tp) {
+            st.telemetry_rows = (TelemetryRow *)malloc(TELEMETRY_ROWS * sizeof(TelemetryRow));
+            if (!st.telemetry_rows) goto cleanup;
+            memset(st.telemetry_rows, 0, TELEMETRY_ROWS * sizeof(TelemetryRow)); /* touch it now */
             st.telemetry = fopen(tp, "w");
-            if (st.telemetry) setvbuf(st.telemetry, NULL, _IOFBF, 1 << 20);
             st.telemetry_start = test_backend_now_seconds();
         }
     }
@@ -1404,6 +1443,9 @@ static int run_receiver(Config *cfg) {
     st.buf_min = (size_t)-1;
     while (app_should_run() && !ATOMIC_LOAD_INT(&st.audio->needs_restart) && !ATOMIC_LOAD_INT(&st.net_failed)) {
         main_sleep_ms(100);
+#ifdef ULLLAS_TEST_BACKEND
+        telemetry_write(&st);
+#endif
 
         int foreign = ATOMIC_LOAD_INT(&st.fec_foreign);
         if (foreign && foreign != fec_noted) {
@@ -1520,7 +1562,9 @@ cleanup:
     if (st.audio) {
         if (audio_started) st.audio->vtable->stop(st.audio);
 #ifdef ULLLAS_TEST_BACKEND
+        telemetry_write(&st);
         if (st.telemetry) fclose(st.telemetry);
+        free(st.telemetry_rows);
 #endif
         st.audio->vtable->destroy(st.audio);
         free(st.audio);

@@ -78,6 +78,14 @@ def analyze_buffer_telemetry(path: str | Path | None, rate: int) -> dict[str, An
     fifo = np.array([float(r.get("fifo", 0.0)) for r in rows])
     target = float(np.median([float(r.get("target", 0.0)) for r in rows]))
     ratio = np.array([float(r.get("ratio", 1.0)) for r in rows])
+    # With drift compensation the *average* level is held, but callbacks always
+    # see it at the same, random point between two packets: up to half a packet
+    # more or less.  The time since the last packet tells which point it is.
+    level = total
+    if rows[0].get("drift") and "since" in rows[0]:
+        burst = np.array([float(r.get("tx_burst", 0.0)) for r in rows])
+        since = np.array([float(r.get("since", 0.0)) for r in rows])
+        level = total + np.clip(since, 0.0, burst) - 0.5 * burst
     under = np.array([float(r.get("underruns", 0.0)) for r in rows])
     starve = np.array([float(r.get("src_starved", 0.0)) for r in rows])
     if target <= 0:
@@ -90,6 +98,7 @@ def analyze_buffer_telemetry(path: str | Path | None, rate: int) -> dict[str, An
     if active.size:
         end = int(active[-1]) + 1
         t, total, avail, fifo, ratio = t[:end], total[:end], avail[:end], fifo[:end], ratio[:end]
+        level = level[:end]
         under, starve = under[:end], starve[:end]
     active_end_t = float(t[-1]) if len(t) else 0.0
 
@@ -156,6 +165,7 @@ def analyze_buffer_telemetry(path: str | Path | None, rate: int) -> dict[str, An
         "min_total_after_settle": float(np.min(ta)) if len(ta) else 0.0,
         "p5_total_after_settle": float(np.percentile(ta, 5)) if len(ta) else 0.0,
         "median_total_after_settle": float(np.median(ta)) if len(ta) else 0.0,
+        "median_level_after_settle": float(np.median(level[mask])) if len(ta) else 0.0,
         "max_total_after_settle": float(np.max(ta)) if len(ta) else 0.0,
         "min_avail_after_settle": float(np.min(aa)) if len(aa) else 0.0,
         "min_fifo_after_settle": float(np.min(fa)) if len(fa) else 0.0,
@@ -685,9 +695,10 @@ def telemetry_time_warp(path: str | Path | None, out_frames: int) -> Optional[np
         if not math.isfinite(ratio) or ratio <= 0.0:
             ratio = 1.0
         step = 1.0 / ratio
-        # Surplus audio the receiver dropped in this callback, for example when
-        # two packets arrived at once right before playback started.
-        if idx + 1 < len(rows):
+        # Surplus dropped by the callback that starts playback, for example
+        # because two packets arrived at once: nothing was playing yet.  A skip
+        # later on is audible and has to show up as an error.
+        if idx == i0 and idx + 1 < len(rows):
             p += max(0, int(rows[idx + 1].get("skipped", 0) or 0)
                      - int(row.get("skipped", 0) or 0))
         m = min(nf, max(0, out_frames - start))
