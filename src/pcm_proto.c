@@ -9,9 +9,8 @@
  *   - use unsigned shifts to avoid signed overflow UB at INT32_MIN/MAX
  *   - assume top-aligned int32 input (full-scale = INT32_MIN..INT32_MAX)
  *
- * For 16-bit we use a right-shift instead of the old rounded divide; the
- * old code did `(s + 32768) / 65536` which is UB at s == INT32_MAX and at
- * s == INT32_MIN, and the rounding gain is inaudible vs the truncation.
+ * Bits that do not fit are cut off.  For 16 bits that is audible, so the sender
+ * reduces the samples with dither first (sample_conv.h).
  */
 
 static inline void pack_s16_le(uint8_t *p, int32_t s) {

@@ -57,6 +57,13 @@ directly, so minutes of streaming take milliseconds and give the same result
 every time.  The drift control (`drift_ctl.c`) is pure arithmetic and has its own
 tests against a simulated buffer in `unit_tests.c`.
 
+Whether audio passes unchanged is checked there too: `test_chain_is_transparent`
+compares the receiver's output with the sender's input, bit for bit or, with
+`--drift-comp`, with the exact value at every played position.  The matching tests
+of the resampler up to 20 kHz, the 16-bit dither and the concealment are in
+`unit_tests.c`.  The end-to-end probes stop at 10 kHz, so they do not notice a
+defect in the treble.
+
 For a change that must not alter behaviour, compare the simulator's trace before
 and after.  It covers every output sample and the state after every callback, in
 all test scenarios plus 400 random ones:
@@ -117,7 +124,7 @@ Notable full-matrix groups:
 - `clean_*`, `clean_multitone_24`, `clean_sweep_24`, `clean_noise_bw_24`: strict clean gates on tone, multi-tone, sweep and band-limited-noise probes.
 - `clean_4ch`, `clean_44k1`, `clean_96k`, `clean_float64`, `clean_wav16/24/32`: channel count, sample-rate and input-format coverage.
 - `clean_4ch_reversed_map`: simulated non-sequential `--out-channels` mapping; `format_mismatch`: bit-depth mismatch must not decode silently.
-- `clean_drift_comp_0ppm`: 0 ppm drift-comp control; currently fails on real SRC distortion.
+- `clean_drift_comp_0ppm`: 0 ppm drift-comp control.
 - `drift_measure_tx_minus_500ppm`: validates the buffer-slope drift estimator against a known clock error.
 - `drift_comp_tx/rx_*`, `drift_comp_*_1500ppm`, `drift_comp_pitch_*`: independent sender/receiver clock errors in both directions; quality/pitch/buffer failures are real test failures.
 - `drift_comp_rx_plus_1500ppm_jitter1` / `drift_comp_tx_minus_1500ppm_jitter1`: one-packet jitter cushion with an independent clock in both directions; a full 256-frame output block must still be produced from the retained cushion when a packet-arrival boundary lands late, without increasing buffer target or latency.

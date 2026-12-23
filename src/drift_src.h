@@ -8,9 +8,10 @@
 extern "C" {
 #endif
 
-#define DRIFT_SRC_TAPS   16
-#define DRIFT_SRC_SUBPH  1024
-#define DRIFT_SRC_FIFO   2048  /* power-of-two internal ring buffer (frames) */
+#define DRIFT_SRC_TAPS      48
+#define DRIFT_SRC_LOOKAHEAD 8    /* taps after the current position; costs reserve */
+#define DRIFT_SRC_SUBPH     1024
+#define DRIFT_SRC_FIFO      2048  /* power-of-two internal ring buffer (frames) */
 
 typedef struct {
     double  ratio;

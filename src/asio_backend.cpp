@@ -39,6 +39,7 @@ struct AsioContext {
     std::vector<int32_t *> out_bufs;
     std::vector<int32_t> in_scratch;
     std::vector<int32_t> out_scratch;
+    uint32_t dither = 0x9E3779B9u;
 };
 
 static AsioContext *g_asio_ctx = NULL;
@@ -88,6 +89,12 @@ static int asio_int32_bits(int type) {
     case ASIOSTInt32LSB16: return 16;
     default:               return 0;
     }
+}
+
+/* Bits an output format holds if they are few enough to need dither, else 0. */
+static int asio_dither_bits(int type) {
+    int bits = type == ASIOSTInt16LSB ? 16 : asio_int32_bits(type);
+    return bits <= 20 ? bits : 0;
 }
 
 static bool asio_type_supported(int type) {
@@ -161,6 +168,8 @@ static void asio_process_buffers(long index) {
         int32_t *src = ctx->out_bufs[i];
         void *dst = bi->buffers[index];
         if (!dst) continue;
+        int bits = asio_dither_bits(ctx->out_sample_types[i]);
+        if (bits > 0) sample_reduce(src, src, (size_t)nframes, bits, &ctx->dither);
         switch (ctx->out_sample_types[i]) {
         case ASIOSTInt16LSB:
             for (long j = 0; j < nframes; j++) {

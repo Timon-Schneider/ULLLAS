@@ -29,6 +29,7 @@ static void restart_stream(RxStream *s) {
     s->have_written = 0;
     s->written      = 0;
     s->parity_gap   = 0;
+    plc_reset(&s->plc);
     tx_clock_reset(&s->clock);
     tx_clock_publish(&s->clock, (int64_t)s->jb->rb.write_frames);
     jb_request_reset(s->jb);
@@ -37,19 +38,21 @@ static void restart_stream(RxStream *s) {
 /* Fill in for lost audio so the timeline stays intact, as far as jb_gap_room()
  * allows. */
 static void conceal(RxStream *s, uint64_t frames) {
+    if (frames == 0) return; /* only parity is missing, no audio */
     int playing = jb_playing(s->jb);
-    /* While the output is silent, a fade-out from the last sample would pop. */
-    if (!playing) s->plc.fade_pos = s->plc.fade_frames;
+    /* While the output is silent, continuing the old audio would pop. */
+    if (!playing) plc_mute(&s->plc);
     size_t room = jb_gap_room(s->jb, playing);
     if (frames > room) frames = room;
 
-    while (frames > 0) {
+    /* Also without any room: the audio after the gap has to be blended in. */
+    do {
         size_t chunk = frames < s->unpacked_frames ? (size_t)frames : s->unpacked_frames;
         plc_conceal(&s->plc, chunk, s->unpacked);
         jb_write(s->jb, s->unpacked, chunk);
         s->frames += (uint64_t)chunk;
         frames -= (uint64_t)chunk;
-    }
+    } while (frames > 0);
 }
 
 /* Determine how many frames a sequence gap actually represents.  The

@@ -38,6 +38,8 @@ typedef struct {
     struct sockaddr_in target_addr;
 
     uint8_t *packet_buf; /* single allocation, sized for max MTU packet */
+    int32_t *reduced;    /* one packet, planar: what 16 bits can hold of it */
+    uint32_t dither;
 
     /* Stream config (constant after init). */
     int sample_rate;

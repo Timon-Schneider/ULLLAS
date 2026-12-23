@@ -3,53 +3,119 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* 16-tap Blackman-Harris windowed sinc interpolator.  The table includes
- * one extra phase (SUBPH) at exactly t=1.0 so adjacent phases can be
- * linearly interpolated; this keeps fractional-delay error far below the
- * test SNR gates while still being cheap in the audio callback. */
-static double coeff[DRIFT_SRC_SUBPH + 1][DRIFT_SRC_TAPS];
-static int    coeff_ready = 0;
+/* An output sample between two input frames is a weighted sum of the last
+ * DRIFT_SRC_TAPS frames, up to DRIFT_SRC_LOOKAHEAD of them after its position.
+ * More lookahead would eat into the jitter buffer, so the filter is lopsided: it
+ * makes up for the missing future with a longer past.  The weights are those with
+ * the least mean square error for a signal of a given spectrum.
+ *
+ * With so little lookahead the error cannot be small everywhere; the spectrum
+ * decides where it goes.  A plain windowed sinc is perfect up to 12 kHz and lets
+ * the treble pulsate by several dB at the rate at which the two clocks drift. */
+typedef struct {
+    int    bands;
+    double edge[6];  /* upper end of each band; 1 = half the sample rate */
+    double level[6]; /* dB */
+} Spectrum;
 
-static double sinc_pi(double x)
+/* Relative to the signal, the error is below -95 dB up to 10 kHz and still below
+ * -35 dB (0.1 dB of ripple) at 20 kHz, for a sample rate of 48 kHz.  Lowering the
+ * top band improves on that, but amplifies what lies above: with -99 dB by 11 dB
+ * instead of 3, which makes clicks worse and wastes headroom. */
+static const Spectrum FULL = {6, {0.5, 0.62, 0.75, 0.84, 0.91, 1.0}, {0, -19, -39, -52, -62, -80}};
+/* If packets are late, the last frames of a block have to do with less lookahead.
+ * Demanding as much treble as above would amplify it instead. */
+static const Spectrum SHORT = {4, {0.5, 0.62, 0.75, 1.0}, {0, -19, -39, -50}};
+/* With no lookahead at all it is a prediction, and that only works for what music
+ * mostly consists of. */
+static const Spectrum NONE = {5, {0.1, 0.25, 0.5, 0.75, 1.0}, {0, -8, -18, -34, -44}};
+
+/* Positions between two frames for which weights are stored.  Interpolating
+ * between adjacent ones adds an error below -110 dB (full) and -75 dB (late). */
+#define LATE_SUBPH 128
+
+typedef double Weights[DRIFT_SRC_TAPS];
+static Weights full[DRIFT_SRC_SUBPH + 1];
+/* By the number of frames available after the position.  With none, it may be up
+ * to two frames past the newest one, see drift_src_process(). */
+static Weights late[DRIFT_SRC_LOOKAHEAD][2 * LATE_SUBPH + 1];
+static int     weights_ready = 0;
+
+/* Correlation of two samples of such a signal that are x frames apart. */
+static double correlation(const Spectrum *sp, double x)
 {
-    if (fabs(x) < 1e-12) return 1.0;
-    double px = 3.14159265358979323846 * x;
-    return sin(px) / px;
+    const double pi  = 3.14159265358979323846;
+    double       sum = 0.0;
+    for (int i = 0; i < sp->bands; i++) {
+        double power = pow(10.0, sp->level[i] / 10.0);
+        double next  = i + 1 < sp->bands ? pow(10.0, sp->level[i + 1] / 10.0) : 0.0;
+        double px    = pi * x * sp->edge[i];
+        sum += (power - next) * sp->edge[i] * (fabs(px) < 1e-9 ? 1.0 : sin(px) / px);
+    }
+    return sum;
 }
 
-static double bh_window(double z)
+typedef struct {
+    const Spectrum *spectrum;
+    double          chol[DRIFT_SRC_TAPS][DRIFT_SRC_TAPS]; /* of the correlation matrix, lower half */
+    Weights         flat;                                 /* its inverse times (1, 1, ...) */
+    double          flat_sum;
+} Design;
+
+static void solve(const Design *d, double *x)
 {
-    /* z = d / (TAPS/2), |z| <= 1.  Blackman-Harris (4-term). */
-    const double pi = 3.14159265358979323846;
-    return 0.35875 + 0.48829 * cos(pi * z) + 0.14128 * cos(2.0 * pi * z) +
-           0.01168 * cos(3.0 * pi * z);
+    for (int i = 0; i < DRIFT_SRC_TAPS; i++) {
+        for (int j = 0; j < i; j++) x[i] -= d->chol[i][j] * x[j];
+        x[i] /= d->chol[i][i];
+    }
+    for (int i = DRIFT_SRC_TAPS - 1; i >= 0; i--) {
+        for (int j = i + 1; j < DRIFT_SRC_TAPS; j++) x[i] -= d->chol[j][i] * x[j];
+        x[i] /= d->chol[i][i];
+    }
 }
 
-static void ensure_coeff(void)
+static void design_init(Design *d, const Spectrum *spectrum)
 {
-    if (coeff_ready) return;
-    const int    left = DRIFT_SRC_TAPS / 2 - 1;
-    const double half = (double)(DRIFT_SRC_TAPS / 2);
-    for (int s = 0; s <= DRIFT_SRC_SUBPH; s++) {
-        double t   = (double)s / (double)DRIFT_SRC_SUBPH;
-        double sum = 0.0;
-        for (int k = 0; k < DRIFT_SRC_TAPS; k++) {
-            double offset = (double)(k - left);
-            double d      = t - offset;
-            double w      = 0.0;
-            if (fabs(d) < half) {
-                w = sinc_pi(d) * bh_window(d / half);
-            }
-            coeff[s][k] = w;
-            sum += w;
-        }
-        if (fabs(sum) > 1e-12) {
-            for (int k = 0; k < DRIFT_SRC_TAPS; k++) coeff[s][k] /= sum;
-        } else {
-            coeff[s][left] = 1.0;
+    d->spectrum = spectrum;
+    for (int i = 0; i < DRIFT_SRC_TAPS; i++) {
+        for (int j = 0; j <= i; j++) {
+            double v = correlation(spectrum, (double)(i - j));
+            for (int k = 0; k < j; k++) v -= d->chol[i][k] * d->chol[j][k];
+            d->chol[i][j] = i == j ? sqrt(v) : v / d->chol[j][j];
         }
     }
-    coeff_ready = 1;
+    for (int i = 0; i < DRIFT_SRC_TAPS; i++) d->flat[i] = 1.0;
+    solve(d, d->flat);
+    d->flat_sum = 0.0;
+    for (int i = 0; i < DRIFT_SRC_TAPS; i++) d->flat_sum += d->flat[i];
+}
+
+/* Weights for the position `pos`, counted from the oldest of the frames used. */
+static void design_weights(const Design *d, double pos, double *w)
+{
+    double sum = 0.0;
+    for (int i = 0; i < DRIFT_SRC_TAPS; i++) w[i] = correlation(d->spectrum, pos - (double)i);
+    solve(d, w);
+    /* Best solution among those that keep a constant level exactly. */
+    for (int i = 0; i < DRIFT_SRC_TAPS; i++) sum += w[i];
+    for (int i = 0; i < DRIFT_SRC_TAPS; i++) w[i] += d->flat[i] * (1.0 - sum) / d->flat_sum;
+}
+
+static void ensure_weights(void)
+{
+    static Design d;
+    if (weights_ready) return;
+    design_init(&d, &FULL);
+    for (int s = 0; s <= DRIFT_SRC_SUBPH; s++) {
+        design_weights(&d, DRIFT_SRC_TAPS - 1 - DRIFT_SRC_LOOKAHEAD + (double)s / DRIFT_SRC_SUBPH, full[s]);
+    }
+    for (int ahead = 0; ahead < DRIFT_SRC_LOOKAHEAD; ahead++) {
+        if (ahead < 2) design_init(&d, ahead ? &SHORT : &NONE);
+        for (int s = 0; s <= (ahead > 0 ? 1 : 2) * LATE_SUBPH; s++) {
+            design_weights(&d, DRIFT_SRC_TAPS - 1 - ahead + (double)s / LATE_SUBPH, late[ahead][s]);
+        }
+    }
+    weights_ready = 1;
 }
 
 static size_t next_pow2(size_t n)
@@ -61,9 +127,9 @@ static size_t next_pow2(size_t n)
 
 void drift_src_init_capacity(DriftSrc *s, int channels, size_t min_frames)
 {
-    ensure_coeff();
+    ensure_weights();
     if (min_frames < (size_t)DRIFT_SRC_FIFO) min_frames = (size_t)DRIFT_SRC_FIFO;
-    size_t cap = next_pow2(min_frames);
+    size_t cap = next_pow2(min_frames + DRIFT_SRC_TAPS);
     memset(s, 0, sizeof(*s));
     s->buf       = (int32_t *)calloc((cap + DRIFT_SRC_TAPS) * (size_t)(channels > 0 ? channels : 1), sizeof(int32_t));
     s->mask      = cap - 1;
@@ -92,6 +158,11 @@ void drift_src_reset(DriftSrc *s)
     s->read_idx  = 0;
     s->read_frac = 0.0;
     s->avail     = 0;
+    /* The frames before the first one count as silence. */
+    if (s->buf) {
+        size_t ch = (size_t)(s->channels > 0 ? s->channels : 1);
+        memset(s->buf + (s->mask + 1 - DRIFT_SRC_TAPS) * ch, 0, DRIFT_SRC_TAPS * ch * sizeof(int32_t));
+    }
 }
 
 void drift_src_set_ratio(DriftSrc *s, double ratio)
@@ -108,8 +179,9 @@ void drift_src_push(DriftSrc *s, const int32_t *interleaved, size_t frames)
     size_t   cap = s->mask + 1;
     size_t   w   = s->write_idx;
 
-    /* Never overwrite unread frames. */
-    size_t space = (s->avail < cap) ? (cap - s->avail) : 0;
+    /* Never overwrite unread frames, nor the past ones the filter still uses. */
+    size_t used  = s->avail + DRIFT_SRC_TAPS;
+    size_t space = used < cap ? cap - used : 0;
     if (frames > space) frames = space;
     if (frames == 0) return;
 
@@ -137,11 +209,10 @@ size_t drift_src_input_needed(const DriftSrc *s, size_t out_frames)
 {
     if (!s || out_frames == 0) return 0;
     double step = (s->ratio > 0.0) ? (1.0 / s->ratio) : 1.0;
-    /* The symmetric 16-tap kernel looks ahead TAPS/2 frames beyond the
-     * integer source position of the last output sample.  Reserving all 16
-     * taps as future lookahead wasted most of a one-packet jitter cushion. */
+    /* Only the lookahead beyond the integer source position of the last output
+     * sample is needed; reserving all taps would waste the jitter cushion. */
     double last = s->read_frac + (double)(out_frames - 1u) * step;
-    size_t n = (size_t)floor(last) + (size_t)(DRIFT_SRC_TAPS / 2) + 1u;
+    size_t n = (size_t)floor(last) + (size_t)DRIFT_SRC_LOOKAHEAD + 1u;
     return n;
 }
 
@@ -198,8 +269,8 @@ size_t drift_src_process(DriftSrc *s,
     }
 
     /* Count output samples whose current (floor) source frame exists.  Near
-     * the end of the available block the loop below extrapolates any missing
-     * future taps, so a single jitter-buffer packet is still sufficient at
+     * the end of the available block the loop below makes do with less
+     * lookahead, so a single jitter-buffer packet is still sufficient at
      * packet-arrival boundaries.  When a full output block is buffered, also
      * allow the final fractional output position to reference the next
      * (virtual) source frame: at ratio < 1 the last output can land just past
@@ -225,104 +296,57 @@ size_t drift_src_process(DriftSrc *s,
     if (produced) *produced = max_out;
     if (max_out == 0) return 0;
 
-    size_t stride   = (size_t)ch;
-    int    leftmost = DRIFT_SRC_TAPS / 2 - 1;
+    size_t stride = (size_t)ch;
+    int    newest = (int)s->avail - 1;
 
     for (size_t k = 0; k < max_out; k++) {
-        double pos  = s->read_frac + (double)k * step;
-        size_t ridx = (size_t)pos;
-        double t    = pos - (double)ridx;
-        double sp   = t * (double)DRIFT_SRC_SUBPH;
-        int    s0   = (int)sp;
-        if (s0 < 0) s0 = 0;
-        if (s0 >= DRIFT_SRC_SUBPH) s0 = DRIFT_SRC_SUBPH - 1;
-        int    s1   = s0 + 1;
-        double f    = sp - (double)s0;
-        if (f < 0.0) f = 0.0;
+        double pos   = s->read_frac + (double)k * step;
+        int    ridx  = (int)pos;
+        int    ahead = newest - ridx;
+
+        const Weights *table = full;
+        double         sp    = DRIFT_SRC_SUBPH;
+        int            last  = DRIFT_SRC_SUBPH;
+        if (ahead >= DRIFT_SRC_LOOKAHEAD) {
+            ahead = DRIFT_SRC_LOOKAHEAD;
+        } else {
+            if (ahead < 0) { /* just past the newest frame */
+                ahead = 0;
+                ridx  = newest;
+            }
+            table = late[ahead];
+            sp    = LATE_SUBPH;
+            last  = (ahead > 0 ? 1 : 2) * LATE_SUBPH;
+        }
+        sp *= pos - (double)ridx;
+        int s0 = (int)sp;
+        if (s0 >= last) s0 = last - 1;
+        double f = sp - (double)s0;
         if (f > 1.0) f = 1.0;
 
-        int si0 = (int)ridx - leftmost;
-        int right_avail = (int)s->avail - 1 - (int)ridx;
+        /* Weights for this position, shared by all channels. */
+        const double *w0 = table[s0], *w1 = table[s0 + 1];
+        double        w[DRIFT_SRC_TAPS];
+        for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) w[tap] = w0[tap] + (w1[tap] - w0[tap]) * f;
 
-        /* Interpolated kernel for this phase, shared by all channels. */
-        double w[DRIFT_SRC_TAPS];
-        for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-            w[tap] = coeff[s0][tap] + (coeff[s1][tap] - coeff[s0][tap]) * f;
-        }
-
-        if (right_avail >= leftmost + 1) {
-            /* Whole kernel is buffered.  The mirrored tail keeps the window
-             * contiguous, so channels can be filtered pairwise without
-             * per-tap wrap checks. */
-            size_t         start = (s->read_idx + ridx - (size_t)leftmost) & s->mask;
-            const int32_t *x     = s->buf + start * stride;
-            int            c     = 0;
-            for (; c + 1 < ch; c += 2) {
-                double a = 0.0, b = 0.0;
-                for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-                    a += w[tap] * (double)x[(size_t)tap * stride + (size_t)c];
-                    b += w[tap] * (double)x[(size_t)tap * stride + (size_t)c + 1u];
-                }
-                planar_out[c][k]     = clamp32(a);
-                planar_out[c + 1][k] = clamp32(b);
-            }
-            if (c < ch) {
-                double a = 0.0;
-                for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-                    a += w[tap] * (double)x[(size_t)tap * stride + (size_t)c];
-                }
-                planar_out[c][k] = clamp32(a);
-            }
-            continue;
-        }
-
-        /* Near the end of a buffered block (one-packet jitter cushion at a
-         * packet-arrival boundary), extrapolate the missing lookahead taps
-         * from recent samples with a short polynomial predictor and keep the
-         * same 16-tap kernel.  This stays zero-latency and avoids a kernel
-         * discontinuity at the boundary. */
-        const int K = 6;
-        int nk = (int)s->avail < K ? (int)s->avail : K;
-        for (int c = 0; c < ch; c++) {
-            double delta[6];
-            double v[6];
-            for (int j = 0; j < nk; j++) {
-                size_t pos = (s->read_idx + s->avail - 1 - (size_t)j) & s->mask;
-                v[j] = (double)s->buf[pos * stride + (size_t)c];
-            }
-            for (int j = nk; j < K; j++) v[j] = v[nk - 1];
-            for (int order = 0; order < K; order++) {
-                delta[order] = v[0];
-                for (int j = 0; j < K - 1 - order; j++) v[j] = v[j] - v[j + 1];
-            }
-            double pred[DRIFT_SRC_TAPS / 2 + 3];
-            for (int d = 1; d <= leftmost + 2; d++) {
-                double val = 0.0;
-                double binom = 1.0; /* C(d+j-1, j) */
-                for (int j = 0; j < K; j++) {
-                    if (j > 0) binom *= (double)(d + j - 1) / (double)j;
-                    val += binom * delta[j];
-                }
-                pred[d] = val;
-            }
-            double acc = 0.0;
+        /* The mirrored tail keeps the window contiguous, so channels can be
+         * filtered pairwise without per-tap wrap checks. */
+        size_t         start = (s->read_idx + (size_t)(ridx + ahead) - (DRIFT_SRC_TAPS - 1)) & s->mask;
+        const int32_t *x     = s->buf + start * stride;
+        int            c     = 0;
+        for (; c + 1 < ch; c += 2) {
+            double a = 0.0, b = 0.0;
             for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) {
-                int    si = si0 + tap;
-                double sv;
-                if (si < 0) {
-                    size_t rb_pos = (s->read_idx - (size_t)(-si)) & s->mask;
-                    sv = (double)s->buf[rb_pos * stride + (size_t)c];
-                } else if ((size_t)si >= s->avail) {
-                    int d = si - ((int)s->avail - 1);
-                    if (d <= leftmost + 2) sv = pred[d];
-                    else sv = pred[leftmost + 2];
-                } else {
-                    size_t rb_pos = (s->read_idx + (size_t)si) & s->mask;
-                    sv = (double)s->buf[rb_pos * stride + (size_t)c];
-                }
-                acc += w[tap] * sv;
+                a += w[tap] * (double)x[(size_t)tap * stride + (size_t)c];
+                b += w[tap] * (double)x[(size_t)tap * stride + (size_t)c + 1u];
             }
-            planar_out[c][k] = clamp32(acc);
+            planar_out[c][k]     = clamp32(a);
+            planar_out[c + 1][k] = clamp32(b);
+        }
+        if (c < ch) {
+            double a = 0.0;
+            for (int tap = 0; tap < DRIFT_SRC_TAPS; tap++) a += w[tap] * (double)x[(size_t)tap * stride + (size_t)c];
+            planar_out[c][k] = clamp32(a);
         }
     }
 

@@ -1,5 +1,6 @@
 #include "network.h"
 #include "pcm_proto.h"
+#include "sample_conv.h"
 #include "udp_chunk.h"
 
 #include <stdio.h>
@@ -82,6 +83,14 @@ static void set_socket_low_latency(ulllas_socket_t s, int is_sender) {
 #endif
 }
 
+static void free_buffers(UdpSender *tx) {
+    free(tx->packet_buf);
+    free(tx->reduced);
+    tx->packet_buf = NULL;
+    tx->reduced    = NULL;
+    fec_tx_destroy(&tx->fec);
+}
+
 int udp_sender_init(UdpSender *tx, const char *target_addr, uint16_t port, const char *iface_addr, bool multicast,
                     int sample_rate, int channels, int bit_depth, int samples_per_audio_buffer, int fec_group_size) {
     init_winsock();
@@ -119,8 +128,10 @@ int udp_sender_init(UdpSender *tx, const char *target_addr, uint16_t port, const
 
     size_t buf_size = ULLLAS_MTU_PAYLOAD;
     tx->packet_buf  = (uint8_t *)calloc(1, buf_size);
-    if (!tx->packet_buf) {
-        fec_tx_destroy(&tx->fec);
+    tx->reduced     = (int32_t *)calloc((size_t)max_per_packet * (size_t)channels, sizeof(int32_t));
+    tx->dither      = 0x9E3779B9u;
+    if (!tx->packet_buf || !tx->reduced) {
+        free_buffers(tx);
         return -1;
     }
 
@@ -129,16 +140,14 @@ int udp_sender_init(UdpSender *tx, const char *target_addr, uint16_t port, const
     tx->target_addr.sin_port   = htons(port);
     if (parse_ipv4(target_addr ? target_addr : "239.77.77.77", &tx->target_addr.sin_addr) != 0) {
         fprintf(stderr, "udp_sender_init: invalid target address '%s'\n", target_addr ? target_addr : "(null)");
-        free(tx->packet_buf);
-        fec_tx_destroy(&tx->fec);
+        free_buffers(tx);
         return -1;
     }
 
     tx->sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (!ULLLAS_SOCK_VALID(tx->sock)) {
         perror("socket");
-        free(tx->packet_buf);
-        fec_tx_destroy(&tx->fec);
+        free_buffers(tx);
         return -1;
     }
 
@@ -182,9 +191,7 @@ void udp_sender_destroy(UdpSender *tx) {
         close_socket(tx->sock);
         tx->sock = ULLLAS_INVALID_SOCKET;
     }
-    free(tx->packet_buf);
-    tx->packet_buf = NULL;
-    fec_tx_destroy(&tx->fec);
+    free_buffers(tx);
     tx->running = false;
 }
 
@@ -222,6 +229,11 @@ static int emit_data_packet(UdpSender *tx, const int32_t *const *channels, int c
     if (channels_count < 0 || channels_count > 255) return -1;
     for (int ch = 0; ch < channels_count; ch++) {
         slice_ptrs[ch] = channels[ch] + sample_offset;
+        if (tx->bit_depth == 16) {
+            int32_t *reduced = tx->reduced + (size_t)ch * (size_t)samples;
+            sample_reduce(slice_ptrs[ch], reduced, (size_t)samples, 16, &tx->dither);
+            slice_ptrs[ch] = reduced;
+        }
     }
 
     size_t payload_capacity = ULLLAS_MTU_PAYLOAD - PCM_HEADER_SIZE;

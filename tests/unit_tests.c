@@ -1458,6 +1458,267 @@ static void test_sample_from_float(void) {
     CHECK(sample_from_float(-0.5) == -(1 << 30));
 }
 
+/* ---------------------------------------------------------------------- */
+/* Transparency                                                           */
+/* ---------------------------------------------------------------------- */
+
+#define TWO_PI 6.283185307179586
+
+/* Worst error of the resampler for a pure tone, relative to its amplitude, in dB.
+ * The clock error lets the read position pass through all phases between two
+ * frames; the exact value at every position is known. */
+static double src_tone_error(double cycles_per_frame, double ratio, int channels) {
+    static int32_t in[256 * 3], out[3][256];
+    int32_t       *outp[3] = {out[0], out[1], out[2]};
+    const double   w = TWO_PI * cycles_per_frame, amp = 1e9;
+    double         worst = 0.0, base = 0.0;
+    uint64_t       pushed = 0;
+    DriftSrc       s;
+    drift_src_init(&s, channels);
+    drift_src_set_ratio(&s, ratio);
+    for (int block = 0; block < 60; block++) {
+        while (drift_src_avail(&s) < drift_src_input_needed(&s, 256)) {
+            for (int i = 0; i < 256; i++, pushed++) {
+                for (int c = 0; c < channels; c++) in[i * channels + c] = (int32_t)lrint(amp * sin(w * (double)pushed + c));
+            }
+            drift_src_push(&s, in, 256);
+        }
+        double frac     = s.read_frac;
+        size_t produced = 0;
+        size_t consumed = drift_src_process(&s, outp, 256, &produced);
+        CHECK(produced == 256);
+        for (int i = 0; i < 256 && block > 0; i++) {
+            for (int c = 0; c < channels; c++) {
+                double e = fabs(out[c][i] - amp * sin(w * (base + frac + i / ratio) + c));
+                if (e > worst) worst = e;
+            }
+        }
+        base += (double)consumed;
+    }
+    drift_src_destroy(&s);
+    return 20.0 * log10(worst / amp);
+}
+
+/* The treble used to pulsate at the rate at which the clocks drift: by 2 dB at
+ * 20 kHz, at a sample rate of 44.1 kHz even by 6 dB. */
+static void test_drift_src_transparent(void) {
+    static const struct {
+        double rate, freq, limit;
+    } c[] = {{48000, 100, -96},   {48000, 1000, -96},  {48000, 5000, -96},  {48000, 10000, -96}, {48000, 14000, -75},
+             {48000, 16000, -53}, {48000, 18000, -48}, {48000, 20000, -36}, {44100, 10000, -96}, {44100, 16000, -53},
+             {44100, 18000, -37}, {44100, 20000, -19}, {96000, 20000, -96}, {192000, 40000, -96}};
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        for (int k = 0; k < 4; k++) {
+            static const double ratio[] = {1.0005, 0.9995, 1.0031, 0.9969};
+            CHECK(src_tone_error(c[i].freq / c[i].rate, ratio[k], 1 + k % 3) < c[i].limit);
+        }
+    }
+}
+
+/* What the filter gives up on is the range just below half the sample rate.  It
+ * must not be amplified much, and a click, which contains all frequencies alike,
+ * must not come out worse than from a plain windowed sinc (-15 dB). */
+static void test_drift_src_full_band(void) {
+    static int32_t in[1024], out[256];
+    int32_t       *outp[1] = {out};
+    double         loudest = 0.0, error = 0.0;
+    size_t         produced;
+    for (int k = 0; k < 64; k++) {
+        /* A click at frame 100, seen from positions with this fraction. */
+        double response[256];
+        for (int t = 0; t < 1024; t++) in[t] = t == 100 ? 1000000000 : 0;
+        DriftSrc s;
+        drift_src_init(&s, 1);
+        drift_src_set_ratio(&s, 1.0 + 1e-8);
+        s.read_frac = (k + 0.5) / 64.0;
+        drift_src_push(&s, in, 1024);
+        drift_src_process(&s, outp, 256, &produced);
+        drift_src_destroy(&s);
+        for (int t = 0; t < 256; t++) response[t] = out[t] / 1e9;
+        for (int i = 0; i < 400; i++) {
+            /* Compare with the exact delay, frequency by frequency. */
+            double w = TWO_PI * 0.5 * (i + 0.5) / 400.0, re = 0.0, im = 0.0, x = w * (100.0 - (k + 0.5) / 64.0);
+            for (int t = 0; t < 256; t++) {
+                re += response[t] * cos(w * t);
+                im += response[t] * sin(w * t);
+            }
+            loudest = fmax(loudest, sqrt(re * re + im * im));
+            error += (re - cos(x)) * (re - cos(x)) + (im - sin(x)) * (im - sin(x));
+        }
+    }
+    CHECK(20.0 * log10(loudest) < 3.5);
+    CHECK(10.0 * log10(error / (64 * 400)) < -15.0);
+}
+
+/* With a late packet the last frames of a block lack lookahead.  Treble used to
+ * come out amplified by up to 36 dB there. */
+static void test_drift_src_missing_lookahead(void) {
+    static const struct {
+        double freq;
+        double limit[DRIFT_SRC_LOOKAHEAD + 1]; /* by frames missing */
+    } c[] = {{1000, {-96, -76, -75, -72, -70, -65, -58, -47, -24}},
+             {5000, {-96, -77, -75, -72, -69, -64, -58, -47, -16}},
+             {10000, {-96, -75, -73, -69, -67, -63, -56, -45, -6}},
+             {15000, {-64, -43, -41, -39, -35, -31, -25, -15, 10}}};
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        const double w = TWO_PI * c[i].freq / 48000.0;
+        for (int missing = 0; missing <= DRIFT_SRC_LOOKAHEAD; missing++) {
+            double worst = 0.0;
+            for (int k = 0; k < 64; k++) {
+                static int32_t in[512], out[256];
+                int32_t       *outp[1]  = {out};
+                size_t         produced = 0;
+                DriftSrc       s;
+                for (int t = 0; t < 512; t++) in[t] = (int32_t)lrint(5e8 * sin(w * t + k));
+                drift_src_init(&s, 1);
+                drift_src_set_ratio(&s, 1.0001);
+                s.read_frac = k / 64.0;
+                drift_src_push(&s, in, drift_src_input_needed(&s, 256) - (size_t)missing);
+                drift_src_process(&s, outp, 256, &produced);
+                CHECK(produced == 256);
+                for (int t = 64; t < 256; t++) {
+                    double e = fabs(out[t] - 5e8 * sin(w * (k / 64.0 + t / 1.0001) + k));
+                    if (e > worst) worst = e;
+                }
+                drift_src_destroy(&s);
+            }
+            CHECK(20.0 * log10(worst / 5e8) < c[i].limit[missing]);
+        }
+    }
+}
+
+/* A new stream must not contain anything of the old one. */
+static void test_drift_src_reset_forgets(void) {
+    static int32_t loud[2048], quiet[512], out[256];
+    int32_t       *outp[1] = {out};
+    size_t         produced;
+    DriftSrc       s;
+    for (int i = 0; i < 2048; i++) loud[i] = 1000000000;
+    drift_src_init(&s, 1);
+    for (int i = 0; i < 6; i++) {
+        drift_src_push(&s, loud, 2048);
+        for (int k = 0; k < 7; k++) drift_src_process(&s, outp, 256, &produced);
+    }
+    drift_src_reset(&s);
+    drift_src_set_ratio(&s, 1.001);
+    drift_src_push(&s, quiet, 512);
+    drift_src_process(&s, outp, 256, &produced);
+    CHECK(produced == 256);
+    for (int i = 0; i < 256; i++) CHECK(out[i] == 0);
+    drift_src_destroy(&s);
+}
+
+/* Amplitude of the component with that many cycles per frame. */
+static double component(const int32_t *x, int n, double cycles) {
+    double re = 0.0, im = 0.0;
+    for (int i = 0; i < n; i++) {
+        re += x[i] * cos(TWO_PI * cycles * i);
+        im += x[i] * sin(TWO_PI * cycles * i);
+    }
+    return 2.0 * sqrt(re * re + im * im) / n;
+}
+
+/* 16 bits: a quiet tone used to come with harmonics almost as loud as itself. */
+static void test_sample_reduce(void) {
+    enum { N = 1 << 17 };
+    int32_t *in = (int32_t *)malloc(N * sizeof(int32_t)), *out = (int32_t *)malloc(N * sizeof(int32_t));
+    CHECK(in && out);
+    if (!in || !out) return;
+    static const int bits[] = {16, 18, 20};
+    uint32_t         state  = 1;
+    for (size_t b = 0; b < 3; b++) {
+        const double step = (double)(1u << (32 - bits[b])), cycles = 1024.0 / N;
+        double       sum = 0.0, power = 0.0;
+        for (int i = 0; i < N; i++) in[i] = (int32_t)lrint(step * sin(TWO_PI * cycles * i));
+        sample_reduce(in, out, N, bits[b], &state);
+        for (int i = 0; i < N; i++) {
+            double e = (double)out[i] - (double)in[i];
+            CHECK(((uint32_t)out[i] & (0xFFFFFFFFu >> bits[b])) == 0);
+            CHECK(fabs(e) <= 1.5 * step);
+            sum += e;
+            power += e * e;
+        }
+        CHECK(fabs(component(out, N, cycles) / step - 1.0) < 0.02);
+        for (int h = 2; h < 12; h++) CHECK(component(out, N, h * cycles) < 0.012 * step);
+        CHECK(fabs(sum / N) < 0.01 * step);
+        CHECK(fabs(power / N / (step * step) - 0.25) < 0.01);
+
+        /* What fits already is not touched, silence least of all. */
+        for (int i = 0; i < N; i++) in[i] = (int32_t)(rnd() & ~(0xFFFFFFFFu >> bits[b]));
+        sample_reduce(in, out, N, bits[b], &state);
+        CHECK(memcmp(in, out, N * sizeof(int32_t)) == 0);
+        /* No wrap-around at full scale, also in place. */
+        for (int i = 0; i < N; i++) in[i] = i % 2 ? INT32_MAX : INT32_MIN;
+        sample_reduce(in, in, N, bits[b], &state);
+        for (int i = 0; i < N; i++) CHECK(i % 2 ? in[i] > 2147000000 : in[i] < -2147000000);
+    }
+    free(in);
+    free(out);
+}
+
+/* A lost packet is replaced by what would have come next, without a click on
+ * either side; everything else stays untouched. */
+static void test_plc_continues_waveform(void) {
+    enum { N = 128, LOST = 40 };
+    static PlcState p;
+    static int32_t  x[60 * N * 2], y[60 * N * 2];
+    for (int i = 0; i < 60 * N; i++) {
+        double t         = i / 48000.0, v = 0.0;
+        for (int h = 1; h < 12; h++) v += sin(TWO_PI * 210.0 * h * t + h) / h;
+        x[2 * i]     = (int32_t)(v * 4e8);
+        x[2 * i + 1] = (int32_t)(v * -1e8);
+    }
+    /* The highest sample rate must not run out of history (the audio is then the
+     * same waveform, only faster, and so is the time after a gap that is blended). */
+    for (int mode = 0; mode < 4; mode++) {
+        int enabled = mode % 2, rate = mode < 2 ? 48000 : 384000, blend = rate / 500;
+        for (int gap = 1; gap <= 3; gap++) {
+            plc_init(&p, 2, (unsigned)rate, enabled);
+            memcpy(y, x, sizeof(y));
+            for (int k = 0; k < 60; k++) {
+                if (k >= LOST && k < LOST + gap) plc_conceal(&p, N, y + k * N * 2);
+                else plc_observe_packet(&p, y + k * N * 2, N);
+            }
+            double error = 0.0, power = 0.0, jump = 0.0, step = 0.0;
+            for (int i = 0; i < 60 * N * 2; i++) {
+                int    in_gap = i >= LOST * N * 2 && i < (LOST + gap) * N * 2;
+                double e      = (double)y[i] - x[i];
+                if (in_gap) {
+                    error += e * e;
+                    power += (double)x[i] * x[i];
+                }
+                /* Only the first 2 ms after a gap are blended. */
+                else if (!enabled || i < LOST * N * 2 || i >= ((LOST + gap) * N + blend) * 2) CHECK(e == 0.0);
+                if (i >= 2) {
+                    jump = fmax(jump, fabs((double)y[i] - y[i - 2]));
+                    step = fmax(step, fabs((double)x[i] - x[i - 2]));
+                }
+            }
+            if (enabled) CHECK(error < 0.01 * power && jump < 1.1 * step);
+            else CHECK(error == power);
+        }
+    }
+
+    /* A long gap ends in silence, and the audio after it fades in. */
+    plc_init(&p, 2, 48000, 1);
+    memcpy(y, x, sizeof(y));
+    for (int k = 0; k < 20; k++) plc_observe_packet(&p, y + k * N * 2, N);
+    for (int k = 20; k < 30; k++) plc_conceal(&p, N, y + k * N * 2);
+    for (int i = 28 * N * 2; i < 30 * N * 2; i++) CHECK(y[i] == 0);
+    plc_observe_packet(&p, y + 30 * N * 2, N);
+    CHECK(abs(y[30 * N * 2]) < 20000000 && y[30 * N * 2 + 200] == x[30 * N * 2 + 200]);
+
+    /* Nothing of an old stream in a new one. */
+    plc_reset(&p);
+    plc_conceal(&p, N, y);
+    for (int i = 0; i < N * 2; i++) CHECK(y[i] == 0);
+    /* Muted: no old audio either, and a gap without room still fades in. */
+    for (int k = 0; k < 20; k++) plc_observe_packet(&p, x + k * N * 2, N);
+    plc_mute(&p);
+    plc_conceal(&p, N, y);
+    for (int i = 0; i < N * 2; i++) CHECK(y[i] == 0);
+}
+
 int main(void) {
     test_config_client_name();
     test_config_validation();
@@ -1486,6 +1747,12 @@ int main(void) {
     test_drift_ctl_limits();
     test_drift_ctl_events();
     test_sample_from_float();
+    test_drift_src_transparent();
+    test_drift_src_full_band();
+    test_drift_src_missing_lookahead();
+    test_drift_src_reset_forgets();
+    test_sample_reduce();
+    test_plc_continues_waveform();
 
     printf("unit tests: %d checks, %d failure(s)\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

@@ -131,7 +131,7 @@ ulllas recv --out-channels 0,1 --port 9000
 | `--in-channels <a,b,…>` | send | `0,1` | ASIO/JACK/CoreAudio input channel indices to capture |
 | `--out-channels <a,b,…>` | recv | `0,1` | ASIO/JACK/CoreAudio output channel indices to play to |
 | `--sample-rate <hz>` | both | `48000` | Sample rate (8000–384000). Ignored on JACK — server sets rate |
-| `--bit-depth <bits>` | both | `24` | Network payload bit depth: `16`, `24`, or `32` |
+| `--bit-depth <bits>` | both | `24` | Network payload bit depth: `16`, `24`, or `32`. With `16`, audio of higher resolution is dithered; 16-bit audio passes unchanged |
 | `--buffer <samples>` | both | `128` | Audio buffer size (8–4096). Lower = less latency. On macOS the device may round to nearest supported size |
 | `--target <ip>` | both | `239.77.77.77` | Target IP (sender) or multicast group to join (receiver) |
 | `--bind <ip>` | recv | `0.0.0.0` | IP to bind the receiving socket to |
@@ -139,9 +139,9 @@ ulllas recv --out-channels 0,1 --port 9000
 | `--iface <ip>` | send | `0.0.0.0` | Outbound interface IP for multicast |
 | `--unicast` | both | off | Use unicast instead of multicast |
 | `--jitter <packets>` | recv | `2` | Receiver-only: static jitter buffer size in packets (1–8). Ignored on sender |
-| `--plc` | recv | off | Packet loss concealment: hold the last frame briefly then fade to silence on loss. No added latency |
+| `--plc` | recv | off | Packet loss concealment: on loss, continue the sound from what was just played and blend into the next packet; gaps over 10 ms fade to silence. No added latency |
 | `--fec <N>` | both | off | XOR forward error correction: send a parity packet every `N` data packets. Receiver delays playback by one FEC group (`N+1` packets) to enable recovery. `N` in `[2..16]`. Use the same `N` on both ends; if they differ the stream plays without recovery |
-| `--drift-comp` | recv | off | Smoothly adjusts the sample rate via Lanczos SRC to track the sender's clock over long sessions. Feed-forward clock-rate estimate; adds only filter history (~0.24 ms) |
+| `--drift-comp` | recv | off | Smoothly adjusts the sample rate to track the sender's clock over long sessions. Feed-forward clock-rate estimate; adds only filter history (~0.24 ms) |
 | `--list-devices` | both | — | List audio devices and exit |
 | `--verbose` | both | off | Show peak levels and full stats in status line |
 | `--help` / `-h` | both | — | Print usage |
@@ -167,7 +167,7 @@ ulllas recv --out-channels 0,1 --port 9000
 
 All calculations assume **48 kHz sample rate** and negligible LAN network latency (<1 ms). The sender and receiver audio buffers each add **buffer / sample_rate** seconds. On the receiver, `--jitter N` adds **N × buffer** frames of jitter buffer latency.
 
-`--drift-comp` inserts a variable-rate Lanczos sample-rate converter (SRC) in the receiver pipeline. The SRC keeps only its filter history (8 frames, ~0.17 ms); it does **not** add an extra packet of playback latency. Clock tracking uses a least-squares estimate of sender and receiver audio rates, not a large buffer. At the default `--buffer 128 --jitter 2` the total added latency is **~0.24 ms** (history + filter group delay).
+`--drift-comp` inserts a variable-rate sample-rate converter (SRC) in the receiver pipeline. The SRC only looks 8 frames (~0.17 ms) ahead; it does **not** add an extra packet of playback latency. Clock tracking uses a least-squares estimate of sender and receiver audio rates, not a large buffer. At the default `--buffer 128 --jitter 2` the total added latency is **~0.24 ms** (history + filter group delay).
 
 ### Default config (`--buffer 128 --jitter 2`)
 
@@ -213,8 +213,22 @@ All calculations assume **48 kHz sample rate** and negligible LAN network latenc
 |---|---|
 | `--jitter N` | Adds `(N − default) × buffer` frames. Each increment of `--jitter` adds one buffer period (~2.67 ms at default 128, ~5.33 ms at 256) |
 | `--fec N` | Raises the jitter buffer to `(N + 1) × buffer` frames (`N × buffer` with `--jitter 1`) so that a lost packet can be recovered in time. E.g. `--fec 4` adds 5 × 128 = 640 frames (13.33 ms) at default buffer. With `--drift-comp`, only the 8-frame SRC history is added on top |
-| `--plc` | None. PLC holds the last frame and fades on loss — no additional buffering |
+| `--plc` | None. PLC works with audio that has already been played — no additional buffering |
 | `--drift-comp` | See above. Adds filter history (8 frames) + filter group delay (3.5 frames) = ~0.24 ms at default 128-frame buffers |
+
+## Transparency
+
+Measured from the sender's input to the receiver's output (48 kHz, 24 bit unless noted):
+
+| Options | What comes out |
+|---|---|
+| Any `--buffer`, `--jitter`, channel count and sample rate | Bit for bit what went in |
+| `--fec N` | Bit for bit, including lost packets that were recovered |
+| `--plc` | Bit for bit unless packets are lost |
+| `--bit-depth 16` | Bit for bit for 16-bit audio; anything finer gets dither, i.e. constant noise at -96 dBFS and no distortion |
+| `--drift-comp` | Not bit-exact by nature. Error more than 95 dB below the signal up to 10 kHz; level constant within 0.05 dB up to 18 kHz and 0.15 dB at 20 kHz (0.15 and 0.8 dB at a sample rate of 44.1 kHz); pitch within 0.3 cents once settled |
+
+Without `--drift-comp`, two devices that do not share a clock drift apart, and every now and then a bit of audio has to be skipped or is missing. That is audible; use `--drift-comp` unless the clocks are synchronised.
 
 ---
 

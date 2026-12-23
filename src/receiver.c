@@ -65,7 +65,7 @@ static size_t play_converted(Receiver *r, const JbBlock *b, int32_t *const *outp
                      .played = r->played};
     drift_src_set_ratio(&r->src, drift_ctl_step(&r->drift, &in));
 
-    /* Read only what the SRC needs to keep its filter history plus the
+    /* Read only what the SRC needs to keep its lookahead plus the
      * current output block fed.  This keeps the ring and FIFO levels
      * stable instead of indefinitely shifting frames from the ring into
      * the FIFO whenever the two clocks differ slightly. */
@@ -165,11 +165,10 @@ static size_t reserve_frames(const Config *cfg, int buffer_size) {
     unsigned group   = cfg->fec_group_size;
     if (group > 0 && packets <= group) packets = group - 1 + (packets < 2 ? packets : 2);
     size_t frames = (size_t)packets * (size_t)buffer_size;
-    /* The SRC filter history is tiny (~0.3 ms) and lives inside the configured
-     * jitter delay; it must not add another full packet of playback latency.
-     * Only tiny buffer sizes need a floor so the resampler always has its TAPS
-     * history available. */
-    if (cfg->drift_comp && frames < DRIFT_SRC_TAPS + 2) frames = DRIFT_SRC_TAPS + 2;
+    /* The lookahead of the converter is tiny (~0.2 ms) and lives inside the
+     * configured jitter delay; it must not add another full packet of playback
+     * latency.  Only tiny buffer sizes need a floor to have it available. */
+    if (cfg->drift_comp && frames < 2 * DRIFT_SRC_LOOKAHEAD + 2) frames = 2 * DRIFT_SRC_LOOKAHEAD + 2;
     return frames;
 }
 
@@ -184,7 +183,7 @@ int receiver_init(Receiver *r, const Config *cfg, int sample_rate, int buffer_si
     /* The SRC input staging buffer and internal FIFO must hold a full
      * receiver block even at the most extreme supported ratio. */
     double max_step   = 1.0 / (1.0 - DRIFT_MAX_RATIO_DEV);
-    r->src_buf_frames = (size_t)ceil((double)buffer_size * max_step) + (size_t)DRIFT_SRC_TAPS + 64u;
+    r->src_buf_frames = (size_t)ceil((double)buffer_size * max_step) + 2u * DRIFT_SRC_LOOKAHEAD + 64u;
 
     if (jb_init(&r->jb, r->channels, sample_rate, (size_t)buffer_size, reserve_frames(cfg, buffer_size),
                 r->src_buf_frames, r->drift_comp) != 0) {

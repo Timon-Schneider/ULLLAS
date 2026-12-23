@@ -629,6 +629,13 @@ static void test_fec(void) {
         CHECK(r->rx.underruns == 0 && r->rx.net.lost == 0);
         CHECK(r->latency_max <= NOMINAL(128, mode[1] ? mode[1] + 1 : 2));
     }
+    /* Lost parity is not lost audio: there is nothing to conceal, and the audio
+     * after it must not be touched. */
+    for (int drift = 0; drift <= 1; drift++) {
+        Result *r = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 2, .tx_fec = 4, .drop_parity = 1, .plc = 1,
+                              .drift_comp = drift, .seconds = 10});
+        CHECK(r->jumps == 0 && r->silence_max == 0.0 && r->rx.net.lost == 0);
+    }
     /* A packet lost right before an unused parity packet has to be concealed
      * like any other, or each one costs a packet of the jitter buffer. */
     double intact = run((Sim){.tx_block = 128, .rx_block = 128, .jitter = 3, .tx_fec = 4, .seconds = 5})->latency_mean;
@@ -769,6 +776,125 @@ static void test_sender_packets(void) {
     udp_receiver_destroy(&rx);
 }
 
+/* From the sender's input to the receiver's output, through a real socket: what
+ * comes out is what went in.  Bit for bit with equal clocks, and with drift
+ * compensation as close as can be told apart. */
+static int32_t res_pcm[2 * 240];
+static void test_chain_is_transparent(void) {
+    enum { N = 128, BLOCKS = 6000 };
+    static const struct {
+        int    bits, fec, lose_every, plc, drift;
+        double tx_ppm, limit; /* of the error, dB below full scale */
+    } c[] = {
+        {24, 0, 0, 0, 0, 0, 0},     {16, 0, 0, 0, 0, 0, 0},      {32, 0, 0, 1, 0, 0, 0},     {24, 4, 7, 1, 0, 0, 0},
+        {24, 0, 0, 0, 1, 80, -70},  {24, 0, 0, 0, 1, -300, -70}, {32, 4, 7, 1, 1, 30, -70}, {16, 0, 0, 0, 1, 80, -70},
+    };
+    static int32_t l[N], r[N], a[N], b[N];
+    const int32_t *in[2]   = {l, r};
+    int32_t       *outp[2] = {a, b};
+    /* Two tones per channel, the upper one in the treble. */
+    const double f[2][2] = {{997.0 / SR, 15000.0 / SR}, {3150.0 / SR, 17000.0 / SR}}, amp = 0.05 * 2147483648.0;
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        UdpReceiver sock;
+        UdpSender   tx;
+        uint16_t    port = 0;
+        for (uint16_t p = 47711; p < 47811 && !port; p++) {
+            if (udp_receiver_init(&sock, "127.0.0.1", p, NULL, NULL, false, SR, 2, c[i].bits, 240) == 0) port = p;
+        }
+        CHECK(port != 0);
+        if (!port) return;
+        CHECK(udp_sender_init(&tx, "127.0.0.1", port, "0.0.0.0", false, SR, 2, c[i].bits, N, c[i].fec) == 0);
+
+        static Result res;
+        memset(&res, 0, sizeof(res));
+        res.cfg = (Config){.jitter_packets = 2, .fec_group_size = (unsigned)c[i].fec, .drift_comp = c[i].drift != 0,
+                           .plc = c[i].plc != 0, .bit_depth = (unsigned)c[i].bits, .out_channel_count = 2};
+        CHECK(receiver_init(&res.rx, &res.cfg, SR, N) == 0);
+
+        const uint32_t mask  = 0xFFFFFFFFu << (32 - c[i].bits);
+        double         worst = 0.0;
+        long           wrong = 0, compared = 0, data = 0;
+        uint64_t       sent = 0;
+        int            block = 0;
+#define TONES(ch, t) (amp * (sin(6.283185307179586 * f[ch][0] * (t)) + sin(6.283185307179586 * f[ch][1] * (t))))
+        for (int cb = 0; block < BLOCKS; cb++) {
+            double at = 0.0007 + (double)cb * N / SR;
+            for (;; block++) {
+                double when = (double)(block + 1) * N / (SR * (1.0 + c[i].tx_ppm * 1e-6));
+                if (when > at) break;
+                for (int k = 0; k < N; k++) {
+                    double t = (double)block * N + k;
+                    l[k]     = (int32_t)((uint32_t)(int32_t)lrint(TONES(0, t)) & mask);
+                    r[k]     = (int32_t)((uint32_t)(int32_t)lrint(TONES(1, t)) & mask);
+                }
+                udp_sender_send_planar(&tx, in, 2, N);
+                for (; sent < tx.total_packets_tx; sent++) {
+                    PcmHeader      h;
+                    const uint8_t *payload;
+                    size_t         len;
+                    CHECK(udp_receiver_recv(&sock, &h, &payload, &len) > 0);
+                    if (!(h.flags & PCM_FLAG_PARITY) && c[i].lose_every && ++data % c[i].lose_every == 0) continue;
+                    g_now = when;
+                    rx_stream_packet(&res.rx.net, &h, payload, len, when);
+                }
+            }
+            g_now = at;
+            receiver_callback(NULL, outp, N, &res.rx);
+            if (cb < BLOCKS / 4 || !res.rx.jb.playing) continue;
+            /* The position in the sender's timeline of every frame just played. */
+            double end = (double)res.rx.jb.rb.read_frames, ratio = 1.0;
+            if (c[i].drift) {
+                end += res.rx.src.read_frac - (double)res.rx.src.avail;
+                ratio = res.rx.drift.ratio;
+            }
+            for (int k = 0; k < N; k++) {
+                double t = end - (double)(N - k) / ratio;
+                for (int ch = 0; ch < 2; ch++) {
+                    double want = TONES(ch, t), got = outp[ch][k];
+                    compared++;
+                    if (!c[i].drift) wrong += outp[ch][k] != (int32_t)((uint32_t)(int32_t)lrint(want) & mask);
+                    else worst = fmax(worst, fabs(got - want));
+                }
+            }
+        }
+#undef TONES
+        CHECK(compared > BLOCKS * N);
+        CHECK(res.rx.underruns == 0 && res.rx.net.lost == 0);
+        CHECK(c[i].lose_every == 0 || res.rx.net.recovered > 100);
+        CHECK(wrong == 0);
+        if (c[i].drift) CHECK(20.0 * log10(worst / 2147483648.0) < c[i].limit);
+        receiver_destroy(&res.rx);
+        udp_sender_destroy(&tx);
+        udp_receiver_destroy(&sock);
+    }
+
+    /* 16 bits from a source with more: noise, but no offset and no distortion. */
+    UdpReceiver sock;
+    UdpSender   tx;
+    uint16_t    port = 0;
+    for (uint16_t p = 47711; p < 47811 && !port; p++) {
+        if (udp_receiver_init(&sock, "127.0.0.1", p, NULL, NULL, false, SR, 2, 16, 240) == 0) port = p;
+    }
+    CHECK(port != 0 && udp_sender_init(&tx, "127.0.0.1", port, "0.0.0.0", false, SR, 2, 16, N, 0) == 0);
+    double sum = 0.0;
+    for (int k = 0; k < N; k++) l[k] = 65536 / 4, r[k] = 5 * 65536;
+    for (int k = 0; k < 1000; k++) {
+        PcmHeader      h;
+        const uint8_t *payload;
+        size_t         len;
+        udp_sender_send_planar(&tx, in, 2, N);
+        CHECK(udp_receiver_recv(&sock, &h, &payload, &len) > 0);
+        CHECK(pcm_unpack_interleaved(payload, len, 2, 16, res_pcm, N) == N);
+        for (int j = 0; j < N; j++) {
+            sum += res_pcm[2 * j] / 65536.0;
+            CHECK(res_pcm[2 * j + 1] == 5 * 65536);
+        }
+    }
+    CHECK(fabs(sum / (1000.0 * N) - 0.25) < 0.01);
+    udp_sender_destroy(&tx);
+    udp_receiver_destroy(&sock);
+}
+
 static void test_multicast_rejoin(void) {
     UdpReceiver rx;
     uint16_t    port = 0;
@@ -847,6 +973,7 @@ int main(int argc, char **argv) {
     test_fec();
     test_oversized_callback();
     test_sender_packets();
+    test_chain_is_transparent();
     test_multicast_rejoin();
 #ifdef _WIN32
     test_main_thread_answers_messages();

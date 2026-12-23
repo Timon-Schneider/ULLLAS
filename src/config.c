@@ -88,7 +88,7 @@ static int parse_option_uint(const char *option, const char *value, unsigned lon
 
 void config_print_usage(const char *prog) {
     fprintf(stderr,
-            "ULLLAS - Ultra Low Latency LAN Audio Streamer v2.0.19\n\n"
+            "ULLLAS - Ultra Low Latency LAN Audio Streamer v2.0.20\n\n"
             "Usage: %s <mode> [options]\n\n"
             "Modes:\n"
             "  send     Capture local audio and stream to network\n"
@@ -113,15 +113,15 @@ void config_print_usage(const char *prog) {
             "  --unicast              Use unicast instead of multicast\n"
             "                          (sender: required when --target is not a multicast IP)\n"
             "  --jitter <packets>     Jitter buffer size in packets (receiver, 1-8) [default: 2]\n"
-            "  --plc                  Enable packet loss concealment (receiver). Holds the last frame\n"
-            "                          briefly and fades to silence on loss. Opt-in.\n"
+            "  --plc                  Enable packet loss concealment (receiver). Continues the sound\n"
+            "                          across lost packets; longer gaps fade to silence. Opt-in.\n"
             "  --fec <N>              Enable XOR forward error correction. Sender emits a parity\n"
             "                          packet every N data packets. Receiver delays playback by\n"
             "                          one FEC group (N+1 packets) to enable recovery. Adds latency.\n"
             "                          N in [2..16].\n"
             "  --drift-comp           Enable clock-drift compensation (receiver). Smoothly adjusts the\n"
             "                          sample rate to track the sender's clock over long sessions.\n"
-            "                          Uses a feed-forward clock-rate estimate and a small SRC history.\n"
+            "                          Uses a feed-forward clock-rate estimate; adds about 0.24 ms.\n"
             "  --list-devices         List available audio devices and exit\n"
             "  --verbose              Verbose output (peak levels in status)\n\n"
             "Multicast (default): one sender reaches all receivers on the LAN.\n"
