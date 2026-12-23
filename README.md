@@ -163,9 +163,19 @@ ulllas recv --out-channels 0,1 --port 9000
 
 ---
 
+## Measurements
+
+![Measured latency, CPU load and transparency of ULLLAS](docs/measurements.png)
+
+Taken with the real sender and receiver, connected by UDP on one PC. The sound cards are simulated: one buffer per card is included in the latency, but the converters of a real sound card and the network cable come on top. The sound card driver is not part of the CPU load.
+
+To repeat the measurements, build the [test programs](tests/README.md) and run `python tests/tools/plot_measurements.py`.
+
+---
+
 ## Latency Reference
 
-All calculations assume **48 kHz sample rate** and negligible LAN network latency (<1 ms). The sender and receiver audio buffers each add **buffer / sample_rate** seconds. On the receiver, `--jitter N` adds **N × buffer** frames of jitter buffer latency.
+All calculations assume **48 kHz sample rate** and negligible LAN network latency (<1 ms). They give the lowest possible latency: two sound cards never hand over their blocks at the same moment, which adds up to one more buffer, half a buffer on average. With the default settings that is 10.67 to 13.33 ms, as the measurements above confirm. The sender and receiver audio buffers each add **buffer / sample_rate** seconds. On the receiver, `--jitter N` adds **N × buffer** frames of jitter buffer latency.
 
 `--drift-comp` inserts a variable-rate sample-rate converter (SRC) in the receiver pipeline. The SRC only looks 8 frames (~0.17 ms) ahead; it does **not** add an extra packet of playback latency. Clock tracking uses a least-squares estimate of sender and receiver audio rates, not a large buffer. At the default `--buffer 128 --jitter 2` the total added latency is **~0.24 ms** (history + filter group delay).
 
@@ -226,7 +236,7 @@ Measured from the sender's input to the receiver's output (48 kHz, 24 bit unless
 | `--fec N` | Bit for bit, including lost packets that were recovered |
 | `--plc` | Bit for bit unless packets are lost |
 | `--bit-depth 16` | Bit for bit for 16-bit audio; anything finer gets dither, i.e. constant noise at -96 dBFS and no distortion |
-| `--drift-comp` | Not bit-exact by nature. Error more than 95 dB below the signal up to 10 kHz; level constant within 0.05 dB up to 18 kHz and 0.15 dB at 20 kHz (0.15 and 0.8 dB at a sample rate of 44.1 kHz); pitch within 0.3 cents once settled |
+| `--drift-comp` | Not bit-exact by nature. Added noise and distortion about 95 dB below a pure tone at 20 kHz (83 dB at a sample rate of 44.1 kHz; the tone ±60 Hz is left out) and far less at lower pitches; level constant within 0.05 dB up to 18 kHz and 0.15 dB at 20 kHz (0.15 and 0.8 dB at 44.1 kHz); timing steady within 0.1 µs (0.9 µs at 44.1 kHz); pitch within 0.3 cents once settled |
 
 Without `--drift-comp`, two devices that do not share a clock drift apart, and every now and then a bit of audio has to be skipped or is missing. That is audible; use `--drift-comp` unless the clocks are synchronised.
 

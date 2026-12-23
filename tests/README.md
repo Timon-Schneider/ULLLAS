@@ -21,6 +21,7 @@ tests/
     ├── run_suite.py        end-to-end scenario runner + report
     ├── compare_reports.py  before/after metric comparison
     ├── drift_bench.py      clock-drift stress benchmark (ramps, combined ±3000 ppm, large buffers)
+    ├── plot_measurements.py  measures latency, CPU load and transparency, draws docs/measurements.png
     └── fuzz_udp.py         black-box UDP protocol fuzzer
 ```
 
